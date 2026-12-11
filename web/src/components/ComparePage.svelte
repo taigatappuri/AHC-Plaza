@@ -14,6 +14,7 @@
   export let compareA = ''
   export let compareB = ''
   export let comparison: Comparison | null = null
+  export let error = ''
   export let conditions: DraftCondition[] = []
   export let features: InputFeatureDefinition[] = []
   export let objective: 'max' | 'min' = 'max'
@@ -173,6 +174,9 @@
     {/if}
   </div>
 
+  <div aria-live="polite" aria-atomic="true">
+    {#if error}<p class="input-error">比較できませんでした。{error}</p>{/if}
+  </div>
   {#if comparison}
     <div class="comparison-result">
       <header class="result-lead">
@@ -202,8 +206,8 @@
       </dl>
       <ComparisonHistogram {comparison} />
     </div>
-  {:else}
-    <div class="empty-state compact"><strong>比較を実行すると結果を表示します</strong></div>
+  {:else if !error}
+    <div class="empty-state compact"><strong>{loading ? '比較中…' : '比較を実行すると結果を表示します'}</strong></div>
   {/if}
 
   <section class="comparison-visualizer-section">

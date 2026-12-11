@@ -48,6 +48,7 @@
   let analysisFeatures: InputFeatureDefinition[] = []
   let comparison: Comparison | null = null
   let comparisonRequest: AbortController | null = null
+  let comparisonError = ''
   let compareConditions: DraftCondition[] = []
   let message = ''
   let loading = false
@@ -69,7 +70,7 @@
   let comment = ''
   let compareA = ''
   let compareB = ''
-  $: if (activeTab !== 'compare' && comparisonRequest) invalidateComparison()
+  $: if (activeTab !== 'compare' && (comparisonRequest || comparisonError)) invalidateComparison()
   let eventSource: EventSource | null = null
   let lastLogRefresh = 0
   let logRefreshInFlight = false
@@ -126,15 +127,19 @@
     catch (error) { message = errorMessage(error) }
   }
   async function compareTuningRuns(a: string, b: string) {
-    try {
-      includeTuning = true
-      await loadRuns()
-      for (const id of [a, b]) if (!runs.some(run => run.id === id)) { const response = await requestJSON<{run: Run}>(`/api/runs/${encodeURIComponent(id)}`); runs = [...runs, response.run] }
-      if (activeTab !== 'tuning') return
-      compareConditions = []
-      compareA = a; compareB = b; activeTab = 'compare'
-      await compareRuns(a, b)
-    } catch (error) { message = errorMessage(error) }
+    includeTuning = true
+    await loadRuns()
+    for (const id of [a, b]) {
+      if (runs.some(run => run.id === id)) continue
+      const response = await requestJSON<{run: Run}>(`/api/runs/${encodeURIComponent(id)}`)
+      runs = [...runs, response.run]
+    }
+    if (activeTab !== 'tuning') return
+    compareConditions = []
+    compareA = a
+    compareB = b
+    activeTab = 'compare'
+    await compareRuns(a, b)
   }
   async function refreshRuns() {
     if (runsRefreshing) return
@@ -389,6 +394,7 @@
     comparisonRequest?.abort()
     comparisonRequest = null
     comparison = null
+    comparisonError = ''
   }
 
   async function compareRuns(runA: string, runB: string, conditions: FeatureCondition[] = []) {
@@ -404,7 +410,7 @@
       })
       if (!request.signal.aborted && result.run_a === compareA && result.run_b === compareB) comparison = result
     } catch (error) {
-      if (!request.signal.aborted) message = errorMessage(error)
+      if (!request.signal.aborted) comparisonError = errorMessage(error)
     } finally {
       if (comparisonRequest === request) comparisonRequest = null
     }
@@ -456,7 +462,7 @@
           <RunTable bind:query={runQuery} {runs} selectedRunId={selectedRun?.id ?? ''} onSelect={openRunDetail} />
         {/if}
       {:else if activeTab === 'compare'}
-        <ComparePage bind:compareA bind:compareB bind:conditions={compareConditions} {runs} {comparison} features={analysisFeatures} objective={configData?.project.objective ?? 'max'} loading={comparisonRequest !== null} onCompare={compareRuns} onInvalidate={invalidateComparison} onConfigureInputFormat={configureInputFormat} />
+        <ComparePage bind:compareA bind:compareB bind:conditions={compareConditions} {runs} {comparison} error={comparisonError} features={analysisFeatures} objective={configData?.project.objective ?? 'max'} loading={comparisonRequest !== null} onCompare={compareRuns} onInvalidate={invalidateComparison} onConfigureInputFormat={configureInputFormat} />
       {:else if activeTab === 'settings'}
         <SettingsPage {configData} onSave={saveConfig} />
       {/if}

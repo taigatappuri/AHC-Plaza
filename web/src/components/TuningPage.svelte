@@ -9,7 +9,7 @@
   let inputDirectories: string[] = [], inputsLoading = false
   export let objective = 'max'
   export let onOpenRun: (id: string) => void = () => {}
-  export let onCompare: (a: string, b: string) => void = () => {}
+  export let onCompare: (a: string, b: string) => Promise<void> = async () => {}
 
   let solver = '', inputDir = '', trials = 100, threads = 0, timeoutMS = 0, seed = 42
   let distributed = false, includeLocal = true, timeScaling = false
@@ -154,7 +154,7 @@
       <div class="table-scroll"><table><thead><tr><th>Trial</th><th>状態</th><th>目的値</th><th>パラメータ</th><th>Run・失敗理由</th></tr></thead><tbody>{#each rows as t}<tr><td>{t.number}</td><td>{states[t.status] ?? t.status}</td><td>{number(t.value)}</td><td><code>{JSON.stringify(t.params)}</code></td><td><div class="trial-actions">{#if t.run_id}<button class="link" onclick={() => onOpenRun(t.run_id)}>Runの詳細</button>{/if}{#if t.status === 'COMPLETE'}<button onclick={() => selectedTrial = t.number}>選択</button>{/if}</div>{#if t.reason}<p class="trial-reason">{t.reason}</p>{/if}</td></tr>{/each}</tbody></table></div>
       <div class="actions"><button disabled={page === 0 || refreshing} onclick={() => { page--; void refresh(detail!.study.id).catch(e => message = errorMessage(e)) }}>前へ</button><span>{page + 1}ページ</span><button disabled={rows.length < 50 || refreshing} onclick={() => { page++; void refresh(detail!.study.id).catch(e => message = errorMessage(e)) }}>次へ</button></div>
       <p>選択中：{selectedTrial === null ? 'デフォルト値を含めた最良候補' : `Trial ${selectedTrial}`}</p>
-      <div class="actions"><button onclick={() => selectedTrial = null}>最良候補を選択</button><button disabled={busy || detail.study.best_value === null} onclick={exportSource}>値を入れたC++を保存</button><button disabled={!detail.study.best_run} onclick={() => onCompare(detail!.study.baseline_run, detail!.study.best_run)}>デフォルト値と最良候補を比較</button></div>
+      <div class="actions"><button onclick={() => selectedTrial = null}>最良候補を選択</button><button disabled={busy || detail.study.best_value === null} onclick={exportSource}>値を入れたC++を保存</button><button disabled={busy || !detail.study.best_run} onclick={() => action(() => onCompare(detail!.study.baseline_run, detail!.study.best_run))}>デフォルト値と最良候補を比較</button></div>
       <div class="actions"><button disabled={busy || active} onclick={deleteStudy}>このStudyを削除</button></div>
     </section>
   {/if}
