@@ -1,8 +1,12 @@
 export const errorMessage = (reason: unknown) => reason instanceof Error ? reason.message : String(reason)
 
+export class HTTPError extends Error {
+  constructor(readonly status: number, message: string) { super(message) }
+}
+
 async function responseError(response: Response) {
   const body = await response.json().catch(() => null) as { error?: unknown } | null
-  return new Error(typeof body?.error === 'string' ? body.error : `HTTP ${response.status}`)
+  return new HTTPError(response.status, typeof body?.error === 'string' ? body.error : `HTTP ${response.status}`)
 }
 
 export async function requestJSON<T>(input: RequestInfo | URL, init?: RequestInit): Promise<T> {

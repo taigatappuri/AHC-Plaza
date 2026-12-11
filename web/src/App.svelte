@@ -74,6 +74,8 @@
   let runQuery = ''
   let showingRunDetail = false
   let workersState: WorkersState | null = null
+  let workersOpened = false
+  $: if (activeTab === 'workers') workersOpened = true
   let executionTarget: 'local' | 'distributed_all' | 'distributed_remote' = 'local'
   let runProgress: RunProgress | null = null
 
@@ -422,10 +424,13 @@
         {/if}
       {:else if activeTab === 'compare'}
         <ComparePage bind:compareA bind:compareB {runs} {comparison} features={analysisFeatures} objective={configData?.project.objective ?? 'max'} loading={comparing} onCompare={compareRuns} onInvalidate={() => comparison = null} onConfigureInputFormat={configureInputFormat} />
-      {:else if activeTab === 'workers'}
-        <WorkersPanel {workersState} onRefresh={loadWorkers} />
-      {:else}
+      {:else if activeTab === 'settings'}
         <SettingsPage {configData} onSave={saveConfig} />
+      {/if}
+      {#if workersOpened}
+        <div hidden={activeTab !== 'workers'}>
+          <WorkersPanel {workersState} onRefresh={loadWorkers} />
+        </div>
       {/if}
     </div>
   </main>

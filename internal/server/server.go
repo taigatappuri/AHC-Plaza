@@ -128,9 +128,14 @@ func (s *Server) BeginShutdown() {
 		return
 	}
 	s.closing = true
-	cancels := make([]context.CancelFunc, 0, len(s.cancels))
+	cancels := make([]context.CancelFunc, 0, len(s.cancels)+len(s.workerJobs))
 	for _, cancel := range s.cancels {
 		cancels = append(cancels, cancel)
+	}
+	for _, job := range s.workerJobs {
+		if job.cancel != nil {
+			cancels = append(cancels, job.cancel)
+		}
 	}
 	s.mu.Unlock()
 	for _, cancel := range cancels {

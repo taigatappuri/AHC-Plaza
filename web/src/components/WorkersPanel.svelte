@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte'
-  import { errorMessage, requestJSON } from '../lib/api'
+  import { errorMessage, HTTPError, requestJSON } from '../lib/api'
   import type { DiscoveredPeer, WorkerActionJob, WorkerHealth, WorkerNode, WorkersGlobalSettings, WorkersState } from '../lib/types'
 
   export let workersState: WorkersState | null = null
@@ -51,6 +51,9 @@
   let jobPollTimer: ReturnType<typeof setTimeout> | undefined
   let passwordInput = ''
   let submittingPassword = false
+  let startingJob = false
+  let destroyed = false
+  const jobStorageKey = 'ahc-plaza.worker-job-id'
 
   // ノード別状態
   let healthByID: Record<string, WorkerHealth> = {}
@@ -69,9 +72,15 @@
 
   onMount(() => {
     void loadPeers()
+    const id = sessionStorage.getItem(jobStorageKey)
+    if (id) {
+      startingJob = true
+      void pollJob(id)
+    }
   })
 
   onDestroy(() => {
+    destroyed = true
     if (jobPollTimer) clearTimeout(jobPollTimer)
   })
 
@@ -122,7 +131,8 @@
   }
 
   async function startSetup() {
-    if (!setupTarget.trim() || activeJob?.status === 'running') return
+    if (!setupTarget.trim() || startingJob || jobRunning) return
+    startingJob = true
     error = ''
     message = ''
     try {
@@ -143,15 +153,23 @@
           run_benchmark: setupRunBenchmark
         })
       })
-      activeJob = job
-      passwordInput = ''
-      scheduleJobPoll(job.id)
+      trackJob(job)
     } catch (reason) {
       error = errorMessage(reason)
+    } finally {
+      startingJob = false
     }
   }
 
+  function trackJob(job: WorkerActionJob) {
+    activeJob = job
+    passwordInput = ''
+    sessionStorage.setItem(jobStorageKey, job.id)
+    scheduleJobPoll(job.id)
+  }
+
   function scheduleJobPoll(jobID: string) {
+    if (destroyed) return
     if (jobPollTimer) clearTimeout(jobPollTimer)
     jobPollTimer = setTimeout(() => { void pollJob(jobID) }, 800)
   }
@@ -159,11 +177,14 @@
   async function pollJob(jobID: string) {
     try {
       const job = await requestJSON<WorkerActionJob>(`/api/workers/jobs/${encodeURIComponent(jobID)}`)
+      if (destroyed || sessionStorage.getItem(jobStorageKey) !== jobID) return
       activeJob = job
+      startingJob = false
       if (job.status === 'running' || job.status === 'needs_ssh_password' || job.status === 'needs_sudo_password') {
         scheduleJobPoll(jobID)
         return
       }
+      sessionStorage.removeItem(jobStorageKey)
       if (job.status === 'succeeded') {
         message = job.kind === 'setup' ? '自動セットアップが完了しました' : 'リモートワーカーをアンインストールしました'
         if (job.kind === 'setup') {
@@ -176,7 +197,15 @@
         error = job.error
       }
     } catch (reason) {
+      if (destroyed) return
       error = errorMessage(reason)
+      if (reason instanceof HTTPError && reason.status === 404) {
+        sessionStorage.removeItem(jobStorageKey)
+        activeJob = null
+        startingJob = false
+      } else if (sessionStorage.getItem(jobStorageKey) === jobID) {
+        scheduleJobPoll(jobID)
+      }
     }
   }
 
@@ -191,6 +220,7 @@
         body: JSON.stringify({ password: cancel ? '' : passwordInput, cancel })
       })
       passwordInput = ''
+      activeJob = { ...activeJob, status: 'running', prompt: '' }
       scheduleJobPoll(activeJob.id)
     } catch (reason) {
       error = errorMessage(reason)
@@ -295,13 +325,31 @@
   }
 
   async function saveEdit(node: WorkerNode) {
+    const parsedThreads = Number(editDraft.threads)
+    const parsedSpeed = Number(editDraft.speed_factor)
+    if (!editDraft.name.trim() || !editDraft.url.trim()) {
+      error = '表示名と URL は必須です'
+      return
+    }
+    if (!Number.isInteger(parsedThreads) || parsedThreads < 0) {
+      error = 'スレッド数は 0 以上の整数にしてください'
+      return
+    }
+    if (!Number.isFinite(parsedSpeed) || parsedSpeed < 0) {
+      error = '速度比は 0 以上の数値にしてください'
+      return
+    }
     busyNodeID = node.id
     error = ''
     try {
       await requestJSON(`/api/workers/${encodeURIComponent(node.id)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(editDraft)
+        body: JSON.stringify({
+          ...editDraft,
+          threads: parsedThreads,
+          speed_factor: parsedSpeed
+        })
       })
       editingNodeID = ''
       await onRefresh()
@@ -329,8 +377,10 @@
   }
 
   async function uninstallNode(node: WorkerNode) {
+    if (startingJob || jobRunning) return
     const dataNote = uninstallRemoveData ? '（キャッシュデータも削除）' : '（キャッシュは保持）'
     if (!confirm(`SSH 経由で "${node.name}" (${node.ssh_host}) 上のワーカーを停止・削除し、設定からも解除しますか？${dataNote}`)) return
+    startingJob = true
     error = ''
     message = ''
     try {
@@ -339,11 +389,11 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ remove_data: uninstallRemoveData })
       })
-      activeJob = job
-      passwordInput = ''
-      scheduleJobPoll(job.id)
+      trackJob(job)
     } catch (reason) {
       error = errorMessage(reason)
+    } finally {
+      startingJob = false
     }
   }
 
@@ -359,13 +409,13 @@
 </script>
 
 <div class="workers-page">
-  {#if message}<div class="notice">{message}</div>{/if}
-  {#if error}<div class="error-banner"><strong>エラー</strong><span>{error}</span></div>{/if}
+  {#if message}<div class="notice" role="status">{message}</div>{/if}
+  {#if error}<div class="error-banner" role="alert"><strong>エラー</strong><span>{error}</span></div>{/if}
 
   <section class="panel-card">
     <div class="card-header">
       <div>
-        <h2>新しい計算資源を自動セットアップ（SSH）</h2>
+        <h2 id="worker-setup-title">新しい計算資源を自動セットアップ（SSH）</h2>
         <p>接続先を入力して「セットアップ」を押すと、SSH 経由でリモート環境を診断し、ワーカー（Docker 優先 / ネイティブ対応）の起動・疎通テスト・ベンチマークまで自動完了します。</p>
       </div>
       <button type="button" class="text-action" onclick={loadPeers} disabled={discoveringPeers}>
@@ -390,10 +440,10 @@
       </div>
     {/if}
 
-    <form class="setup-primary-row" onsubmit={(e) => { e.preventDefault(); void startSetup() }}>
+    <form id="worker-setup" class="setup-primary-row" aria-labelledby="worker-setup-title" onsubmit={(e) => { e.preventDefault(); void startSetup() }}>
       <label class="grow">
         <span class="field-label">SSH 接続先（<code>user@host</code> または <code>~/.ssh/config</code> ホスト名）</span>
-        <input bind:value={setupTarget} placeholder="例: ubuntu@100.80.12.34 または home-server" disabled={jobRunning} />
+        <input required bind:value={setupTarget} placeholder="例: ubuntu@100.80.12.34 または home-server" disabled={jobRunning || startingJob} />
       </label>
       <label class="name-input">
         <span class="field-label">表示名（任意）</span>
@@ -407,7 +457,7 @@
           <option value="native">ネイティブ直接</option>
         </select>
       </label>
-      <button type="submit" class="primary-action setup-submit" disabled={!setupTarget.trim() || jobRunning}>
+      <button type="submit" class="primary-action setup-submit" disabled={startingJob || jobRunning}>
         {jobRunning ? 'セットアップ中…' : 'セットアップ'}
       </button>
     </form>
@@ -415,10 +465,10 @@
     <details class="advanced-options">
       <summary>詳細オプション（ポート・SSH鍵・スレッド数・Dockerイメージ）</summary>
       <div class="advanced-grid">
-        <label>ワーカーポート<input type="number" min="1" max="65535" bind:value={setupWorkerPort} /></label>
+        <label>ワーカーポート<input form="worker-setup" required type="number" min="1" max="65535" bind:value={setupWorkerPort} /></label>
         <label>HTTP 公開ホスト（空=自動解決）<input bind:value={setupPublicHost} placeholder="例: 100.80.12.34" /></label>
-        <label>使用スレッド数（0=自動）<input type="number" min="0" bind:value={setupThreads} /></label>
-        <label>SSH ポート（0=既定）<input type="number" min="0" max="65535" bind:value={setupSSHPort} /></label>
+        <label>使用スレッド数（0=自動）<input form="worker-setup" type="number" min="0" bind:value={setupThreads} /></label>
+        <label>SSH ポート（0=既定）<input form="worker-setup" type="number" min="0" max="65535" bind:value={setupSSHPort} /></label>
         <label>SSH ユーザー（任意）<input bind:value={setupSSHUser} placeholder="user@host未指定時" /></label>
         <label>SSH 秘密鍵パス（任意）<input bind:value={setupSSHKeyPath} placeholder="例: ~/.ssh/id_ed25519" /></label>
         <label>Docker イメージ（空=自動ビルド）<input bind:value={setupDockerImage} placeholder="例: ghcr.io/.../ahc-plaza-worker:latest" /></label>
@@ -435,6 +485,8 @@
           </div>
           {#if jobRunning}
             <button type="button" class="danger-action" onclick={cancelJob}>中止</button>
+          {:else}
+            <button type="button" class="text-action" onclick={() => activeJob = null}>閉じる</button>
           {/if}
         </div>
 
@@ -504,7 +556,7 @@
               <button type="button" class="text-action" disabled={busyNodeID === node.id} onclick={() => benchmarkNode(node)}>ベンチマーク</button>
               <button type="button" class="text-action" disabled={busyNodeID === node.id} onclick={() => startEdit(node)}>編集</button>
               {#if node.ssh_host}
-                <button type="button" class="danger-link" disabled={busyNodeID === node.id || jobRunning} onclick={() => uninstallNode(node)}>アンインストール</button>
+                <button type="button" class="danger-link" disabled={busyNodeID === node.id || startingJob || jobRunning} onclick={() => uninstallNode(node)}>アンインストール</button>
               {/if}
               <button type="button" class="remove-action" disabled={busyNodeID === node.id} onclick={() => removeNode(node)}>解除</button>
             </div>

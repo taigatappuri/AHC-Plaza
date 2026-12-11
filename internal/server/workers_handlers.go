@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"runtime"
 	"strings"
@@ -16,18 +17,18 @@ import (
 )
 
 type workerActionJob struct {
-	mu          sync.Mutex
-	ID          string                           `json:"id"`
-	Kind        string                           `json:"kind"`   // "setup" or "uninstall"
-	Status      string                           `json:"status"` // "running", "needs_ssh_password", "needs_sudo_password", "succeeded", "failed", "cancelled"
-	Prompt      string                           `json:"prompt,omitempty"`
-	Logs        []string                         `json:"logs"`
-	Error       string                           `json:"error,omitempty"`
-	Node        *distributed.SanitizedWorkerNode `json:"node,omitempty"`
-	CreatedAt   time.Time                        `json:"created_at"`
-	UpdatedAt   time.Time                        `json:"updated_at"`
-	credCh      chan credentialSubmission
-	cancel      context.CancelFunc
+	mu        sync.Mutex
+	ID        string                           `json:"id"`
+	Kind      string                           `json:"kind"`   // "setup" or "uninstall"
+	Status    string                           `json:"status"` // "running", "needs_ssh_password", "needs_sudo_password", "succeeded", "failed", "cancelled"
+	Prompt    string                           `json:"prompt,omitempty"`
+	Logs      []string                         `json:"logs"`
+	Error     string                           `json:"error,omitempty"`
+	Node      *distributed.SanitizedWorkerNode `json:"node,omitempty"`
+	CreatedAt time.Time                        `json:"created_at"`
+	UpdatedAt time.Time                        `json:"updated_at"`
+	credCh    chan credentialSubmission
+	cancel    context.CancelFunc
 }
 
 type credentialSubmission struct {
@@ -78,6 +79,32 @@ func (j *workerActionJob) appendLog(line string) {
 	j.Logs = append(j.Logs, line)
 	j.UpdatedAt = time.Now().UTC()
 	j.mu.Unlock()
+}
+
+func (j *workerActionJob) fail(ctx context.Context, err error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if errors.Is(ctx.Err(), context.Canceled) || j.Status == "cancelled" {
+		j.Status = "cancelled"
+	} else {
+		j.Status = "failed"
+	}
+	j.Prompt = ""
+	j.Error = err.Error()
+	j.Logs = append(j.Logs, "エラー: "+err.Error())
+	j.UpdatedAt = time.Now().UTC()
+}
+
+func (s *Server) registerWorkerJob(job *workerActionJob) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return false
+	}
+	s.pruneFinishedWorkerJobsLocked(50)
+	s.workerJobs[job.ID] = job
+	s.runWG.Add(1)
+	return true
 }
 
 func (j *workerActionJob) snapshot() map[string]any {
@@ -186,12 +213,8 @@ func (s *Server) addWorker(w http.ResponseWriter, r *http.Request) {
 		}
 		health = &h
 	}
-	cfg, err := distributed.LoadWorkersConfig(s.WorkersConfig)
-	if writeErrorIf(w, http.StatusInternalServerError, err) {
-		return
-	}
-	cfg.Workers = append(cfg.Workers, node)
-	if _, err := distributed.SaveWorkersConfig(s.WorkersConfig, cfg); writeErrorIf(w, http.StatusBadRequest, err) {
+	_, err = distributed.UpdateWorkersConfig(s.WorkersConfig, func(cfg *distributed.WorkersConfig) error { return cfg.AddWorker(node) })
+	if writeErrorIf(w, http.StatusBadRequest, err) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -205,15 +228,13 @@ func (s *Server) handleWorkerSettings(w http.ResponseWriter, r *http.Request) {
 	if writeErrorIf(w, http.StatusBadRequest, decodeJSON(r, &input)) {
 		return
 	}
-	cfg, err := distributed.LoadWorkersConfig(s.WorkersConfig)
-	if writeErrorIf(w, http.StatusInternalServerError, err) {
-		return
-	}
-	cfg.Settings.DefaultScheduleMode = input.DefaultScheduleMode
-	cfg.Settings.IncludeLocal = input.IncludeLocal
-	cfg.Settings.TimeScaling = input.TimeScaling
-	cfg.Settings.LocalThreads = input.LocalThreads
-	saved, err := distributed.SaveWorkersConfig(s.WorkersConfig, cfg)
+	saved, err := distributed.UpdateWorkersConfig(s.WorkersConfig, func(cfg *distributed.WorkersConfig) error {
+		cfg.Settings.DefaultScheduleMode = input.DefaultScheduleMode
+		cfg.Settings.IncludeLocal = input.IncludeLocal
+		cfg.Settings.TimeScaling = input.TimeScaling
+		cfg.Settings.LocalThreads = input.LocalThreads
+		return nil
+	})
 	if writeErrorIf(w, http.StatusBadRequest, err) {
 		return
 	}
@@ -229,10 +250,15 @@ func (s *Server) handleWorkerBenchmarkLocal(w http.ResponseWriter, r *http.Reque
 	if writeErrorIf(w, http.StatusInternalServerError, err) {
 		return
 	}
-	cfg.Settings.LocalBenchmarkScore = bench.Score
-	cfg.Settings.LocalBenchmarkAt = time.Now().UTC().Format(time.RFC3339)
-	cfg.RecalculateSpeedFactors()
-	saved, err := distributed.SaveWorkersConfig(s.WorkersConfig, cfg)
+	saved, err := distributed.UpdateWorkersConfig(s.WorkersConfig, func(current *distributed.WorkersConfig) error {
+		if current.Settings.LocalThreads != cfg.Settings.LocalThreads {
+			return errors.New("計測中にローカルの並列数が変更されました")
+		}
+		current.Settings.LocalBenchmarkScore = bench.Score
+		current.Settings.LocalBenchmarkAt = time.Now().UTC().Format(time.RFC3339)
+		current.RecalculateSpeedFactors()
+		return nil
+	})
 	if writeErrorIf(w, http.StatusInternalServerError, err) {
 		return
 	}
@@ -272,59 +298,24 @@ func (s *Server) handleWorkersSetup(w http.ResponseWriter, r *http.Request) {
 		credCh:    make(chan credentialSubmission, 1),
 		cancel:    cancel,
 	}
-	s.mu.Lock()
-	s.workerJobs[job.ID] = job
-	s.mu.Unlock()
+	if !s.registerWorkerJob(job) {
+		cancel()
+		writeError(w, http.StatusServiceUnavailable, errors.New("サーバーを終了中です"))
+		return
+	}
 
 	go func() {
+		defer s.runWG.Done()
 		defer cancel()
 		res, err := distributed.ProvisionRemoteWorker(jobCtx, req, jobCredentialProvider{job: job}, job.appendLog)
 		if err != nil {
-			job.mu.Lock()
-			if job.Status != "cancelled" {
-				job.Status = "failed"
-			}
-			job.Error = err.Error()
-			job.Logs = append(job.Logs, "エラー: "+err.Error())
-			job.UpdatedAt = time.Now().UTC()
-			job.mu.Unlock()
+			job.fail(jobCtx, err)
 			return
 		}
-		cfg, loadErr := distributed.LoadWorkersConfig(s.WorkersConfig)
-		if loadErr != nil {
-			job.mu.Lock()
-			job.Status = "failed"
-			job.Error = loadErr.Error()
-			job.UpdatedAt = time.Now().UTC()
-			job.mu.Unlock()
-			return
-		}
-		// 既存に同じ URL のノードがあれば置き換え、無ければ追加
-		replaced := false
-		for i := range cfg.Workers {
-			if cfg.Workers[i].URL == res.Node.URL {
-				res.Node.ID = cfg.Workers[i].ID
-				cfg.Workers[i] = res.Node
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			cfg.Workers = append(cfg.Workers, res.Node)
-		}
-		cfg.RecalculateSpeedFactors()
-		saved, saveErr := distributed.SaveWorkersConfig(s.WorkersConfig, cfg)
+		finalNode, saveErr := distributed.SaveProvisionedWorker(jobCtx, s.WorkersConfig, res)
 		if saveErr != nil {
-			job.mu.Lock()
-			job.Status = "failed"
-			job.Error = saveErr.Error()
-			job.UpdatedAt = time.Now().UTC()
-			job.mu.Unlock()
+			job.fail(jobCtx, saveErr)
 			return
-		}
-		finalNode := res.Node
-		if found, _, ok := saved.FindNode(res.Node.ID); ok {
-			finalNode = found
 		}
 		san := finalNode.Sanitize()
 		job.mu.Lock()
@@ -365,8 +356,16 @@ func (s *Server) handleWorkerJob(w http.ResponseWriter, r *http.Request) {
 		if writeErrorIf(w, http.StatusBadRequest, decodeJSON(r, &input)) {
 			return
 		}
+		job.mu.Lock()
+		defer job.mu.Unlock()
+		if job.Status != "needs_ssh_password" && job.Status != "needs_sudo_password" {
+			writeError(w, http.StatusConflict, errors.New("現在パスワード入力待ちではありません"))
+			return
+		}
 		select {
 		case job.credCh <- credentialSubmission{password: input.Password, cancel: input.Cancel}:
+			job.Status = "running"
+			job.Prompt = ""
 			writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})
 		default:
 			writeError(w, http.StatusConflict, errors.New("現在パスワード入力待ちではありません"))
@@ -429,56 +428,53 @@ func (s *Server) updateWorker(w http.ResponseWriter, r *http.Request, workerID s
 	if writeErrorIf(w, http.StatusBadRequest, decodeJSON(r, &input)) {
 		return
 	}
-	cfg, err := distributed.LoadWorkersConfig(s.WorkersConfig)
-	if writeErrorIf(w, http.StatusInternalServerError, err) {
+	saved, err := distributed.UpdateWorkersConfig(s.WorkersConfig, func(cfg *distributed.WorkersConfig) error {
+		_, idx, ok := cfg.FindNode(workerID)
+		if !ok {
+			return distributed.ErrWorkerNotFound
+		}
+		n := &cfg.Workers[idx]
+		if input.Name != nil {
+			n.Name = strings.TrimSpace(*input.Name)
+		}
+		if input.URL != nil {
+			n.URL = strings.TrimRight(strings.TrimSpace(*input.URL), "/")
+		}
+		if input.Token != nil && strings.TrimSpace(*input.Token) != "" {
+			n.Token = strings.TrimSpace(*input.Token)
+		}
+		if input.Threads != nil {
+			n.Threads = *input.Threads
+		}
+		if input.Enabled != nil {
+			n.Enabled = *input.Enabled
+		}
+		if input.Group != nil {
+			n.Group = strings.TrimSpace(*input.Group)
+		}
+		if input.SpeedFactor != nil {
+			n.SpeedFactor = *input.SpeedFactor
+		}
+		return nil
+	})
+	if errors.Is(err, distributed.ErrWorkerNotFound) {
+		writeError(w, http.StatusNotFound, err)
 		return
 	}
-	_, idx, ok := cfg.FindNode(workerID)
-	if !ok {
-		writeError(w, http.StatusNotFound, errors.New("ワーカーが見つかりません"))
-		return
-	}
-	n := &cfg.Workers[idx]
-	if input.Name != nil {
-		n.Name = strings.TrimSpace(*input.Name)
-	}
-	if input.URL != nil {
-		n.URL = strings.TrimRight(strings.TrimSpace(*input.URL), "/")
-	}
-	if input.Token != nil && strings.TrimSpace(*input.Token) != "" {
-		n.Token = strings.TrimSpace(*input.Token)
-	}
-	if input.Threads != nil {
-		n.Threads = *input.Threads
-	}
-	if input.Enabled != nil {
-		n.Enabled = *input.Enabled
-	}
-	if input.Group != nil {
-		n.Group = strings.TrimSpace(*input.Group)
-	}
-	if input.SpeedFactor != nil {
-		n.SpeedFactor = *input.SpeedFactor
-	}
-	saved, err := distributed.SaveWorkersConfig(s.WorkersConfig, cfg)
 	if writeErrorIf(w, http.StatusBadRequest, err) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"worker": saved.Workers[idx].Sanitize()})
+	node, _, _ := saved.FindNode(workerID)
+	writeJSON(w, http.StatusOK, map[string]any{"worker": node.Sanitize()})
 }
 
 func (s *Server) deleteWorker(w http.ResponseWriter, r *http.Request, workerID string) {
-	cfg, err := distributed.LoadWorkersConfig(s.WorkersConfig)
+	_, err := distributed.UpdateWorkersConfig(s.WorkersConfig, func(cfg *distributed.WorkersConfig) error { return cfg.RemoveWorker(workerID) })
+	if errors.Is(err, distributed.ErrWorkerNotFound) {
+		writeError(w, http.StatusNotFound, err)
+		return
+	}
 	if writeErrorIf(w, http.StatusInternalServerError, err) {
-		return
-	}
-	_, idx, ok := cfg.FindNode(workerID)
-	if !ok {
-		writeError(w, http.StatusNotFound, errors.New("ワーカーが見つかりません"))
-		return
-	}
-	cfg.Workers = append(cfg.Workers[:idx], cfg.Workers[idx+1:]...)
-	if _, err := distributed.SaveWorkersConfig(s.WorkersConfig, cfg); writeErrorIf(w, http.StatusInternalServerError, err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
@@ -507,7 +503,7 @@ func (s *Server) benchmarkWorker(w http.ResponseWriter, r *http.Request, workerI
 	if writeErrorIf(w, http.StatusInternalServerError, err) {
 		return
 	}
-	node, idx, ok := cfg.FindNode(workerID)
+	node, _, ok := cfg.FindNode(workerID)
 	if !ok {
 		writeError(w, http.StatusNotFound, errors.New("ワーカーが見つかりません"))
 		return
@@ -517,24 +513,41 @@ func (s *Server) benchmarkWorker(w http.ResponseWriter, r *http.Request, workerI
 	if writeErrorIf(w, http.StatusBadGateway, err) {
 		return
 	}
-	cfg.Workers[idx].BenchmarkScore = bench.Score
-	cfg.Workers[idx].BenchmarkThreads = bench.Threads
-	cfg.Workers[idx].BenchmarkAt = time.Now().UTC().Format(time.RFC3339)
-	cfg.RecalculateSpeedFactors()
-	saved, err := distributed.SaveWorkersConfig(s.WorkersConfig, cfg)
+	saved, err := distributed.UpdateWorkersConfig(s.WorkersConfig, func(cfg *distributed.WorkersConfig) error {
+		current, idx, ok := cfg.FindNode(workerID)
+		if !ok {
+			return distributed.ErrWorkerNotFound
+		}
+		if current.Threads != node.Threads || current.URL != node.URL {
+			return errors.New("計測中に計算資源の設定が変更されました")
+		}
+		cfg.Workers[idx].BenchmarkScore = bench.Score
+		cfg.Workers[idx].BenchmarkThreads = bench.Threads
+		cfg.Workers[idx].BenchmarkAt = time.Now().UTC().Format(time.RFC3339)
+		cfg.RecalculateSpeedFactors()
+		return nil
+	})
+	if errors.Is(err, distributed.ErrWorkerNotFound) {
+		writeError(w, http.StatusNotFound, err)
+		return
+	}
 	if writeErrorIf(w, http.StatusInternalServerError, err) {
 		return
 	}
+	node, _, _ = saved.FindNode(workerID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"benchmark": bench,
-		"worker":    saved.Workers[idx].Sanitize(),
+		"worker":    node.Sanitize(),
 	})
 }
 
 func (s *Server) uninstallWorker(w http.ResponseWriter, r *http.Request, workerID string) {
 	var req distributed.UninstallRequest
 	if r.Body != nil {
-		_ = decodeJSON(r, &req)
+		if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
 	}
 	cfg, err := distributed.LoadWorkersConfig(s.WorkersConfig)
 	if writeErrorIf(w, http.StatusInternalServerError, err) {
@@ -556,29 +569,23 @@ func (s *Server) uninstallWorker(w http.ResponseWriter, r *http.Request, workerI
 		credCh:    make(chan credentialSubmission, 1),
 		cancel:    cancel,
 	}
-	s.mu.Lock()
-	s.workerJobs[job.ID] = job
-	s.mu.Unlock()
+	if !s.registerWorkerJob(job) {
+		cancel()
+		writeError(w, http.StatusServiceUnavailable, errors.New("サーバーを終了中です"))
+		return
+	}
 
 	go func() {
+		defer s.runWG.Done()
 		defer cancel()
 		if err := distributed.UninstallRemoteWorker(jobCtx, node, req, jobCredentialProvider{job: job}, job.appendLog); err != nil {
-			job.mu.Lock()
-			if job.Status != "cancelled" {
-				job.Status = "failed"
-			}
-			job.Error = err.Error()
-			job.Logs = append(job.Logs, "エラー: "+err.Error())
-			job.UpdatedAt = time.Now().UTC()
-			job.mu.Unlock()
+			job.fail(jobCtx, err)
 			return
 		}
-		latest, loadErr := distributed.LoadWorkersConfig(s.WorkersConfig)
-		if loadErr == nil {
-			if _, idx, exists := latest.FindNode(workerID); exists {
-				latest.Workers = append(latest.Workers[:idx], latest.Workers[idx+1:]...)
-				_, _ = distributed.SaveWorkersConfig(s.WorkersConfig, latest)
-			}
+		_, err := distributed.UpdateWorkersConfig(s.WorkersConfig, func(cfg *distributed.WorkersConfig) error { return cfg.RemoveDeployment(node) })
+		if err != nil {
+			job.fail(jobCtx, fmt.Errorf("リモート削除後の登録解除に失敗しました: %w", err))
+			return
 		}
 		job.mu.Lock()
 		job.Status = "succeeded"
@@ -588,4 +595,21 @@ func (s *Server) uninstallWorker(w http.ResponseWriter, r *http.Request, workerI
 	}()
 
 	writeJSON(w, http.StatusAccepted, job.snapshot())
+}
+
+func (s *Server) pruneFinishedWorkerJobsLocked(maxKeep int) {
+	if len(s.workerJobs) < maxKeep {
+		return
+	}
+	for id, j := range s.workerJobs {
+		j.mu.Lock()
+		finished := j.Status == "succeeded" || j.Status == "failed" || j.Status == "cancelled"
+		j.mu.Unlock()
+		if finished {
+			delete(s.workerJobs, id)
+			if len(s.workerJobs) < maxKeep {
+				break
+			}
+		}
+	}
 }
