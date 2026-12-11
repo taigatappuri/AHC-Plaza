@@ -199,6 +199,24 @@ func executeWorkersList() error {
 	return nil
 }
 
+// Go の flag は最初の位置引数で解析を止めるので、接続先の前後のオプションを受け取る。
+func parseWorkerTarget(flags *flag.FlagSet, args []string) (string, error) {
+	if err := flags.Parse(args); err != nil {
+		return "", &commandError{Code: 2, Err: err}
+	}
+	if flags.NArg() == 0 {
+		return "", nil
+	}
+	target := flags.Arg(0)
+	if err := flags.Parse(flags.Args()[1:]); err != nil {
+		return "", &commandError{Code: 2, Err: err}
+	}
+	if flags.NArg() != 0 {
+		return "", &commandError{Code: 2, Err: errors.New("接続先は1つだけ指定してください")}
+	}
+	return target, nil
+}
+
 func executeWorkersAdd(args []string) error {
 	flags := flag.NewFlagSet("workers add", flag.ContinueOnError)
 	name := flags.String("name", "", "worker display name")
@@ -207,13 +225,13 @@ func executeWorkersAdd(args []string) error {
 	threads := flags.Int("threads", 0, "worker threads (0=auto)")
 	group := flags.String("group", "", "optional group label")
 	skipTest := flags.Bool("no-test", false, "skip connectivity test")
-	if err := flags.Parse(args); err != nil {
-		return &commandError{Code: 2, Err: err}
+	target, err := parseWorkerTarget(flags, args)
+	if err != nil {
+		return err
 	}
 	var node distributed.WorkerNode
-	var err error
-	if flags.NArg() > 0 && strings.HasPrefix(flags.Arg(0), "ahc-worker://") {
-		node, err = distributed.ParseConnectURI(flags.Arg(0))
+	if target != "" {
+		node, err = distributed.ParseConnectURI(target)
 		if err != nil {
 			return &commandError{Code: 2, Err: err}
 		}
@@ -253,12 +271,7 @@ func executeWorkersAdd(args []string) error {
 		fmt.Printf("Connected: %s (%s/%s, %d cores, pahcer=%t, g++=%t, cargo=%t)\n",
 			node.Name, health.OS, health.Arch, health.NumCPU, health.HasPahcer, health.HasGXX, health.HasCargo)
 	}
-	cfg, err := distributed.LoadWorkersConfig("")
-	if err != nil {
-		return err
-	}
-	cfg.Workers = append(cfg.Workers, node)
-	if _, err := distributed.SaveWorkersConfig("", cfg); err != nil {
+	if _, err := distributed.UpdateWorkersConfig("", func(cfg *distributed.WorkersConfig) error { return cfg.AddWorker(node) }); err != nil {
 		return err
 	}
 	fmt.Printf("Added worker %s (%s)\n", node.Name, node.ID)
@@ -279,15 +292,18 @@ func executeWorkersSetup(args []string) error {
 	threads := flags.Int("threads", 0, "worker threads (0=auto)")
 	group := flags.String("group", "", "optional group label")
 	noBench := flags.Bool("no-benchmark", false, "skip initial benchmark")
-	if err := flags.Parse(args); err != nil {
-		return &commandError{Code: 2, Err: err}
+	target, err := parseWorkerTarget(flags, args)
+	if err != nil {
+		return err
 	}
-	if flags.NArg() < 1 {
+	if target == "" {
 		return &commandError{Code: 2, Err: errors.New("接続先（例: user@host）を指定してください")}
 	}
 	runBench := !*noBench
-	res, err := distributed.ProvisionRemoteWorker(context.Background(), distributed.ProvisionRequest{
-		Target:        flags.Arg(0),
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	res, err := distributed.ProvisionRemoteWorker(ctx, distributed.ProvisionRequest{
+		Target:        target,
 		Name:          *name,
 		SSHPort:       *sshPort,
 		SSHUser:       *sshUser,
@@ -306,20 +322,18 @@ func executeWorkersSetup(args []string) error {
 	if err != nil {
 		return err
 	}
-	cfg, err := distributed.LoadWorkersConfig("")
+	node, err := distributed.SaveProvisionedWorker(ctx, "", res)
 	if err != nil {
 		return err
 	}
-	cfg.Workers = append(cfg.Workers, res.Node)
-	cfg.RecalculateSpeedFactors()
-	if _, err := distributed.SaveWorkersConfig("", cfg); err != nil {
-		return err
-	}
-	fmt.Printf("Setup complete! Registered worker %s (%s) at %s\n", res.Node.Name, res.Node.ID, res.Node.URL)
+	fmt.Printf("Setup complete! Registered worker %s (%s) at %s\n", node.Name, node.ID, node.URL)
 	return nil
 }
 
 func executeWorkersTest(args []string) error {
+	if len(args) > 1 {
+		return &commandError{Code: 2, Err: errors.New("ワーカーは1つだけ指定してください")}
+	}
 	cfg, err := distributed.LoadWorkersConfig("")
 	if err != nil {
 		return err
@@ -328,44 +342,51 @@ func executeWorkersTest(args []string) error {
 	if len(args) > 0 {
 		targetID = args[0]
 	}
+	var failures []error
+	matched := false
 	for _, w := range cfg.Workers {
 		if targetID != "" && w.ID != targetID && w.Name != targetID {
 			continue
 		}
+		matched = true
 		client := distributed.NewWorkerClient(w, 1.0)
 		health, err := client.Health(context.Background())
 		if err != nil {
-			fmt.Printf("FAIL %s (%s): %v\n", w.Name, w.URL, err)
+			failures = append(failures, fmt.Errorf("%s (%s): %w", w.Name, w.URL, err))
 			continue
 		}
 		fmt.Printf("OK   %s (%s): %s/%s %d cores (pahcer=%t g++=%t cargo=%t)\n",
 			w.Name, w.URL, health.OS, health.Arch, health.NumCPU, health.HasPahcer, health.HasGXX, health.HasCargo)
 	}
-	return nil
+	if targetID != "" && !matched {
+		return fmt.Errorf("%w: %s", distributed.ErrWorkerNotFound, targetID)
+	}
+	return errors.Join(failures...)
 }
 
 func executeWorkersBenchmark(args []string) error {
 	flags := flag.NewFlagSet("workers benchmark", flag.ContinueOnError)
 	localOnly := flags.Bool("local", false, "benchmark local machine only")
-	if err := flags.Parse(args); err != nil {
-		return &commandError{Code: 2, Err: err}
+	targetID, err := parseWorkerTarget(flags, args)
+	if err != nil {
+		return err
 	}
 	cfg, err := distributed.LoadWorkersConfig("")
 	if err != nil {
 		return err
 	}
-	targetID := ""
-	if flags.NArg() > 0 {
-		targetID = flags.Arg(0)
-	}
+	var failures []error
+	matched := false
+	var localScore float64
+	measured := make(map[string]distributed.BenchmarkResponse)
 	if *localOnly || targetID == "" || targetID == "local" {
 		fmt.Println("Running local parallel benchmark...")
 		res, err := distributed.RunParallelBenchmark(context.Background(), cfg.Settings.LocalThreads)
 		if err != nil {
 			return err
 		}
-		cfg.Settings.LocalBenchmarkScore = res.Score
-		cfg.Settings.LocalBenchmarkAt = time.Now().UTC().Format(time.RFC3339)
+		localScore = res.Score
+		matched = true
 		fmt.Printf("Local: score=%.1f threads=%d (%s, %dms)\n", res.Score, res.Threads, res.Method, res.DurationMS)
 	}
 	if !*localOnly && targetID != "local" {
@@ -377,71 +398,76 @@ func executeWorkersBenchmark(args []string) error {
 			if !w.Enabled && targetID == "" {
 				continue
 			}
+			matched = true
 			fmt.Printf("Running benchmark on %s (%s)...\n", w.Name, w.URL)
 			client := distributed.NewWorkerClient(*w, 1.0)
 			res, err := client.Benchmark(context.Background(), w.Threads)
 			if err != nil {
-				fmt.Printf("FAIL %s: %v\n", w.Name, err)
+				failures = append(failures, fmt.Errorf("%s: %w", w.Name, err))
 				continue
 			}
-			w.BenchmarkScore = res.Score
-			w.BenchmarkThreads = res.Threads
-			w.BenchmarkAt = time.Now().UTC().Format(time.RFC3339)
+			measured[w.ID] = res
 			fmt.Printf("OK   %s: score=%.1f threads=%d (%s, %dms)\n", w.Name, res.Score, res.Threads, res.Method, res.DurationMS)
 		}
 	}
-	cfg.RecalculateSpeedFactors()
-	if _, err := distributed.SaveWorkersConfig("", cfg); err != nil {
-		return err
+	if !matched && targetID != "" {
+		return fmt.Errorf("%w: %s", distributed.ErrWorkerNotFound, targetID)
 	}
-	return nil
+	_, err = distributed.UpdateWorkersConfig("", func(current *distributed.WorkersConfig) error {
+		at := time.Now().UTC().Format(time.RFC3339)
+		if localScore > 0 && cfg.Settings.LocalThreads == current.Settings.LocalThreads {
+			current.Settings.LocalBenchmarkScore, current.Settings.LocalBenchmarkAt = localScore, at
+		}
+		for i := range current.Workers {
+			w := &current.Workers[i]
+			if res, ok := measured[w.ID]; ok {
+				original, _, _ := cfg.FindNode(w.ID)
+				if w.URL == original.URL && w.Threads == original.Threads {
+					w.BenchmarkScore, w.BenchmarkThreads, w.BenchmarkAt = res.Score, res.Threads, at
+				}
+			}
+		}
+		current.RecalculateSpeedFactors()
+		return nil
+	})
+	return errors.Join(append(failures, err)...)
 }
 
 func executeWorkersRemove(args []string) error {
-	if len(args) < 1 {
+	if len(args) != 1 {
 		return &commandError{Code: 2, Err: errors.New("worker-id を指定してください")}
 	}
-	cfg, err := distributed.LoadWorkersConfig("")
-	if err != nil {
+	if _, err := distributed.UpdateWorkersConfig("", func(cfg *distributed.WorkersConfig) error { return cfg.RemoveWorker(args[0]) }); err != nil {
 		return err
 	}
-	_, idx, ok := cfg.FindNode(args[0])
-	if !ok {
-		return fmt.Errorf("ワーカーが見つかりません: %s", args[0])
-	}
-	removed := cfg.Workers[idx]
-	cfg.Workers = append(cfg.Workers[:idx], cfg.Workers[idx+1:]...)
-	if _, err := distributed.SaveWorkersConfig("", cfg); err != nil {
-		return err
-	}
-	fmt.Printf("Removed worker %s (%s) from local config.\n", removed.Name, removed.ID)
+	fmt.Printf("Removed worker %s from local config.\n", args[0])
 	return nil
 }
 
 func executeWorkersUninstall(args []string) error {
 	flags := flag.NewFlagSet("workers uninstall", flag.ContinueOnError)
 	removeData := flags.Bool("remove-data", false, "also remove worker cache volume/directory")
-	if err := flags.Parse(args); err != nil {
-		return &commandError{Code: 2, Err: err}
+	target, err := parseWorkerTarget(flags, args)
+	if err != nil {
+		return err
 	}
-	if flags.NArg() < 1 {
+	if target == "" {
 		return &commandError{Code: 2, Err: errors.New("worker-id を指定してください")}
 	}
 	cfg, err := distributed.LoadWorkersConfig("")
 	if err != nil {
 		return err
 	}
-	node, idx, ok := cfg.FindNode(flags.Arg(0))
+	node, _, ok := cfg.FindNode(target)
 	if !ok {
-		return fmt.Errorf("ワーカーが見つかりません: %s", flags.Arg(0))
+		return fmt.Errorf("ワーカーが見つかりません: %s", target)
 	}
 	if err := distributed.UninstallRemoteWorker(context.Background(), node, distributed.UninstallRequest{RemoveData: *removeData}, ttyCredentialProvider{}, func(line string) {
 		fmt.Println("  " + line)
 	}); err != nil {
 		return err
 	}
-	cfg.Workers = append(cfg.Workers[:idx], cfg.Workers[idx+1:]...)
-	if _, err := distributed.SaveWorkersConfig("", cfg); err != nil {
+	if _, err := distributed.UpdateWorkersConfig("", func(cfg *distributed.WorkersConfig) error { return cfg.RemoveDeployment(node) }); err != nil {
 		return err
 	}
 	fmt.Printf("Uninstalled and removed worker %s (%s).\n", node.Name, node.ID)

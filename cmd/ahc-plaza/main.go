@@ -270,10 +270,6 @@ func executeRun(args []string) error {
 		Distributed:         *distributedRun,
 		ScheduleMode:        *scheduleMode,
 	}
-	if *noLocal {
-		v := false
-		req.IncludeLocal = &v
-	}
 	if *workersFlag != "" {
 		for _, part := range strings.Split(*workersFlag, ",") {
 			if trimmed := strings.TrimSpace(part); trimmed != "" {
@@ -281,11 +277,18 @@ func executeRun(args []string) error {
 			}
 		}
 	}
-	if *timeScaling {
-		v := true
-		req.TimeScaling = &v
-	}
-	summary, err := usecase.ExecuteRun(context.Background(), req)
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "no-local":
+			includeLocal := !*noLocal
+			req.IncludeLocal = &includeLocal
+		case "time-scaling":
+			req.TimeScaling = timeScaling
+		}
+	})
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	summary, err := usecase.ExecuteRun(ctx, req)
 	if *jsonOutput {
 		if encodeErr := json.NewEncoder(os.Stdout).Encode(summary); encodeErr != nil {
 			return &commandError{Code: 4, Err: encodeErr}

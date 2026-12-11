@@ -36,6 +36,9 @@ func executeDistributedRun(
 	if scheduleMode == "" {
 		scheduleMode = wCfg.Settings.DefaultScheduleMode
 	}
+	if scheduleMode != distributed.ScheduleModeDynamic && scheduleMode != distributed.ScheduleModeDeterministic {
+		return RunSummary{}, fmt.Errorf("未対応のスケジュール方式です: %q", scheduleMode)
+	}
 	timeScaling := wCfg.Settings.TimeScaling
 	if request.TimeScaling != nil {
 		timeScaling = *request.TimeScaling
@@ -44,6 +47,9 @@ func executeDistributedRun(
 	selectedIDs := make(map[string]bool, len(request.WorkerIDs))
 	for _, id := range request.WorkerIDs {
 		if id != "" {
+			if _, _, exists := wCfg.FindNode(id); !exists {
+				return RunSummary{}, fmt.Errorf("指定された計算資源が見つかりません: %s", id)
+			}
 			selectedIDs[id] = true
 		}
 	}
