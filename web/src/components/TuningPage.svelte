@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { errorMessage, requestJSON } from '../lib/api'
+  import { applyToSelectedSource } from '../lib/tuning-source.js'
   import { mergeTrialHistory, trialHistoryLimit, trialHistoryOffset } from '../lib/tuning-history.js'
   import type { TuneParameter, TuneScan, TuneStudy, TuneTrial, TuneEnvironment, TuneDetail } from '../lib/tuning'
   import AppleSelect from './AppleSelect.svelte'
@@ -30,6 +31,7 @@
   let events: EventSource | null = null, destroyed = false
   let refreshRequest: AbortController | null = null
   $: refreshing = refreshRequest !== null
+  let sourceSelection = new AbortController()
   let selectedTrial: number | null = null
   let selectedStudyID = ""
   let previousParameters: TuneParameter[] = [], caseCount: number | null = null, countInput = ""
@@ -59,7 +61,7 @@
       if (best !== null) points.push(`${35 + (t.number + 1) / count * 710},${155 - (best - lo) / (hi - lo || 1) * 130}`)
     }); return points.join(' ')
   }
-  async function post<T>(path: string, body: unknown = {}): Promise<T> { return requestJSON<T>(`/api/tuning/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) }
+  async function post<T>(path: string, body: unknown = {}, signal?: AbortSignal): Promise<T> { return requestJSON<T>(`/api/tuning/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal }) }
   async function action(fn: () => Promise<void>) { if (busy) return; busy = true; message = ''; try { await fn() } catch (e) { message = errorMessage(e) } finally { busy = false } }
   async function loadInputDirectories() {
     inputsLoading = true
@@ -71,9 +73,42 @@
     } finally { inputsLoading = false }
   }
   async function loadStudies() { studies = await requestJSON<TuneStudy[]>('/api/tuning/studies') }
-  async function detect() { await action(async () => { const response = await post<{ scan: TuneScan; profile: TuneParameter[] | null; previous_profile: { parameters: TuneParameter[] } | null }>('scan', { solver }); scan = response.scan; previousParameters=response.previous_profile?.parameters ?? []; parameters = structuredClone(response.profile ?? scan.parameters); message = response.profile ? 'このソースと一致する保存プロファイルを適用しました。' : 'コメントから検出しました。探索範囲を確認してください。' }) }
+  function selectSolver(value: string) {
+    sourceSelection.abort()
+    sourceSelection = new AbortController()
+    solver = value
+    scan = null
+    previousParameters = []
+    parameters = []
+    message = ''
+  }
+
+  async function detect() {
+    const signal = sourceSelection.signal
+    await action(() => applyToSelectedSource(signal,
+      () => post<{ scan: TuneScan; profile: TuneParameter[] | null; previous_profile: { parameters: TuneParameter[] } | null }>('scan', { solver }, signal),
+      response => {
+        scan = response.scan
+        previousParameters = response.previous_profile?.parameters ?? []
+        parameters = structuredClone(response.profile ?? response.scan.parameters)
+        message = response.profile ? 'このソースと一致する保存プロファイルを適用しました。' : 'コメントから検出しました。探索範囲を確認してください。'
+      }
+    ))
+  }
   async function setup() { await action(async () => { environment = await post<TuneEnvironment>('environment/setup'); message = '専用環境の準備ができました。' }) }
-  async function saveProfile() { await action(async () => { parameters = await requestJSON<TuneParameter[]>('/api/tuning/profiles', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ solver, hash: scan?.hash, parameters }) }); message = 'このソース用の探索設定を保存しました。' }) }
+  async function saveProfile() {
+    const signal = sourceSelection.signal
+    await action(() => applyToSelectedSource(signal,
+      () => requestJSON<TuneParameter[]>('/api/tuning/profiles', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ solver, hash: scan?.hash, parameters }), signal
+      }),
+      saved => {
+        parameters = saved
+        message = 'このソース用の探索設定を保存しました。'
+      }
+    ))
+  }
   function studyTargets(request: TuneDetail['manifest']['request'], workers: WorkerNode[]) {
     if (!request.distributed) return 'ローカル'
     if (!request.worker_ids?.length) return '分散実行（登録設定）'
@@ -161,7 +196,7 @@
   async function resume() { if (!detail) return; await action(async () => { await post(`studies/${detail!.study.id}/resume`, { additional_trials: additional }); additional = 0; await refresh(detail!.study.id) }) }
   async function exportSource() { if (!detail) return; await action(async () => { const result = await post<{ path: string; source: string }>(`studies/${detail!.study.id}/export`, { number: selectedTrial }); const url = URL.createObjectURL(new Blob([result.source], { type: 'text/plain;charset=utf-8' })); const a = document.createElement('a'); a.href = url; a.download = result.path.split('/').pop() ?? 'main.best.cpp'; a.click(); URL.revokeObjectURL(url); message = `保存しました: ${result.path}` }) }
   async function deleteStudy() { if (!detail || active) return; const id = detail.study.id; if (!confirm(`Study ${id} を削除します。関連Runを含む約 ${mb(detail.usage_bytes)} を解放します。この操作は取り消せません。`)) return; await action(async () => { await requestJSON(`/api/tuning/studies/${id}`, { method: 'DELETE' }); clearStudy(); await loadStudies(); message = `Study ${id} を削除しました。` }) }
-  onMount(() => { void Promise.all([loadStudies(), loadInputDirectories(), requestJSON<TuneEnvironment>('/api/tuning/environment').then(v => environment = v)]).catch(e => message = errorMessage(e)); return () => { destroyed = true; events?.close(); refreshRequest?.abort() } })
+  onMount(() => { void Promise.all([loadStudies(), loadInputDirectories(), requestJSON<TuneEnvironment>('/api/tuning/environment').then(v => environment = v)]).catch(e => message = errorMessage(e)); return () => { destroyed = true; events?.close(); refreshRequest?.abort(); sourceSelection.abort() } })
 </script>
 
 <div class="tuning">
@@ -181,7 +216,7 @@
     <h2>新しいチューニング</h2>
     <p>チューニングしたいパラメータの行に <code>// @tune (下限値) (上限値) step=(刻み)</code> のコメントをつけてください</p>
     <div class="fields">
-      <div class="select-field"><span class="select-label">ソース</span><AppleSelect ariaLabel="ソース" bind:value={solver} options={solverOptions} placeholder="選択してください" onChange={() => { scan = null; parameters = [] }} /></div>
+      <div class="select-field"><span class="select-label">ソース</span><AppleSelect ariaLabel="ソース" value={solver} options={solverOptions} placeholder="選択してください" onChange={selectSolver} /></div>
       <div class="select-field"><span class="select-label">入力セット</span><AppleSelect ariaLabel="入力セット" bind:value={inputDir} options={inputDirOptions} placeholder="選択してください" /></div>
       <button disabled={busy || inputsLoading} onclick={() => action(loadInputDirectories)}>入力セットを再読込</button>
       <button disabled={busy || !solver} onclick={detect}>パラメータを検出</button>
