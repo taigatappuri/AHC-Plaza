@@ -182,7 +182,8 @@
   </div>
   <section class="artifact-panel">
     <header class="artifact-header">
-      <div class="artifact-tabs" role="tablist" aria-label="実行の成果物">
+      <div class="artifact-tabs" role="tablist" aria-label="実行の成果物" data-active={activeArtifact}>
+        <span class="artifact-tab-pill" aria-hidden="true"></span>
         <button class:active={activeArtifact === 'logs'} role="tab" aria-selected={activeArtifact === 'logs'} onclick={() => activeArtifact = 'logs'}>ログ</button>
         <button class:active={activeArtifact === 'source'} role="tab" aria-selected={activeArtifact === 'source'} onclick={() => activeArtifact = 'source'}>ソース</button>
       </div>
@@ -205,9 +206,10 @@
 
 <style>
   .run-title { display: flex; align-items: center; gap: 10px; }
-  .run-status-badge { padding: 3px 7px; color: var(--pencil); background: var(--paper-shade); border-radius: 3px; font: 11px var(--mono); }
-  .back-action { padding: 2px 0; color: var(--graphite); background: transparent; font-size: 12px; font-weight: 500; }
-  .back-action:hover { color: var(--selection); }
+  .run-status-badge { padding: 3px 9px; color: var(--pencil); background: var(--paper-shade); border-radius: var(--radius-pill); font: 11px var(--mono); }
+  .back-action { padding: 6px 10px; color: var(--graphite); background: transparent; border-radius: 8px; font-size: 12px; font-weight: 500; }
+  .back-action:hover { color: var(--selection); background: color-mix(in srgb, var(--selection) 9%, transparent); transform: translateX(-2px); }
+  .back-action:active { transform: translateX(-2px) scale(0.96); }
   .run-status-badge.succeeded { color: var(--pass); }
   .run-status-badge.failed { color: var(--failure); }
   .run-status-badge.running, .run-status-badge.queued { color: var(--selection); }
@@ -220,17 +222,38 @@
   .stats-directory { display: flex; align-items: baseline; gap: 8px; min-width: 0; font: 11px var(--mono); }
   .stats-directory span, .stats-directory small { color: var(--pencil); }
   .stats-directory small { overflow: hidden; max-width: 320px; text-overflow: ellipsis; white-space: nowrap; }
-  .run-summary { display: grid; grid-template-columns: repeat(5, 1fr); margin: 0; background: var(--paper); }
+  .run-summary { display: grid; grid-template-columns: repeat(5, 1fr); margin: 0; background: var(--paper); border-radius: 10px; box-shadow: 0 1px 2px rgba(28, 32, 36, .04); overflow: hidden; }
   .run-summary div { padding: 14px 16px; border-right: 1px solid var(--rule); }
   .run-summary div:last-child { border-right: 0; }
   .run-summary dt { color: var(--pencil); font-size: 11px; }
   .run-summary dd { margin: 7px 0 0; color: var(--graphite); font: 18px var(--mono); }
-  .artifact-panel { overflow: hidden; background: var(--paper); }
-  .artifact-header { display: flex; align-items: center; justify-content: space-between; min-height: 46px; padding: 0 16px; border-bottom: 1px solid var(--rule); }
-  .artifact-tabs { display: flex; align-self: stretch; gap: 4px; }
-  .artifact-tabs button { position: relative; padding: 0 12px; color: var(--pencil); background: transparent; font-size: 12px; }
-  .artifact-tabs button.active { color: var(--graphite); font-weight: 600; }
-  .artifact-tabs button.active::after { position: absolute; right: 10px; bottom: -1px; left: 10px; height: 2px; background: var(--selection); content: ''; }
+  .artifact-panel { overflow: hidden; background: var(--paper); border-radius: 10px; box-shadow: 0 1px 2px rgba(28, 32, 36, .04); }
+  .artifact-header { display: flex; align-items: center; justify-content: space-between; min-height: 48px; padding: 6px 16px; border-bottom: 1px solid var(--rule); }
+  .artifact-tabs {
+    position: relative;
+    display: inline-grid;
+    grid-template-columns: repeat(2, 72px);
+    padding: 3px;
+    background: var(--paper-shade);
+    border-radius: 999px;
+    box-shadow: inset 0 1px 2px rgba(28, 32, 36, .06);
+  }
+  .artifact-tab-pill {
+    position: absolute;
+    z-index: 0;
+    top: 3px;
+    bottom: 3px;
+    left: 3px;
+    width: 72px;
+    background: #fff;
+    border-radius: 999px;
+    box-shadow: 0 1px 4px rgba(28, 32, 36, .14);
+    transition: transform var(--dur-spring) var(--ease-spring);
+    pointer-events: none;
+  }
+  .artifact-tabs[data-active='source'] .artifact-tab-pill { transform: translateX(72px); }
+  .artifact-tabs button { position: relative; z-index: 1; height: 28px; padding: 0 10px; color: var(--pencil); background: transparent; border-radius: 999px; font-size: 12px; font-weight: 500; }
+  .artifact-tabs button.active { color: var(--selection); font-weight: 600; }
   .case-sort-button { display: inline-flex; align-items: center; gap: 5px; padding: 0; color: inherit; background: transparent; font: inherit; text-align: left; }
   .case-sort-button:hover { color: var(--selection); }
   .case-sort-indicator { color: var(--selection); }

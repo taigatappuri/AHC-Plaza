@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { InputGenerateRequest, InputGenerateResult, InputGenerator, InputParameter } from '../lib/types'
+  import AppleSelect from './AppleSelect.svelte'
 
   export let generators: InputGenerator[] = []
   export let inputGeneratorLoading = false
@@ -19,6 +20,7 @@
   let attempted = false
 
   $: if (generators[0] && !generators.some((item) => item.name === generator)) selectGenerator(generators[0])
+  $: generatorOptions = generators.map((option) => ({ value: option.name, label: option.name, description: option.source }))
   $: localError = validate(generator, caseCount, seedStart, inputDirectoryName, parameters)
 
   function selectGenerator(option: InputGenerator) {
@@ -59,7 +61,17 @@
 
 <form class="input-recipe" onsubmit={(event) => { event.preventDefault(); submit() }}>
   <div class="input-fields">
-    <label class="input-field input-field-wide"><span class="field-label">入力生成器</span><select bind:value={generator} disabled={inputGeneratorLoading || !generators.length} onchange={() => { const option = generators.find((item) => item.name === generator); if (option) selectGenerator(option) }}><option value="">使用できる生成器がありません</option>{#each generators as option}<option value={option.name}>{option.name} · {option.source}</option>{/each}</select></label>
+    <div class="input-field input-field-wide">
+      <span class="field-label">入力生成器</span>
+      <AppleSelect
+        bind:value={generator}
+        options={generatorOptions}
+        placeholder="使用できる生成器がありません"
+        disabled={inputGeneratorLoading || !generators.length}
+        ariaLabel="入力生成器"
+        onChange={(nextName) => { const option = generators.find((item) => item.name === nextName); if (option) selectGenerator(option) }}
+      />
+    </div>
     <label class="input-field"><span class="field-label">ケース数</span><input type="number" min="1" max="10000" bind:value={caseCount} /></label>
     <label class="input-field"><span class="field-label">開始seed</span><input type="number" min="0" bind:value={seedStart} /></label>
     <label class="input-field input-field-wide"><span class="field-label">出力先</span><div class="path-input"><span>{defaultOutputDir}/</span><input bind:value={inputDirectoryName} placeholder="baseline" /></div></label>
@@ -75,7 +87,7 @@
 
   {#if attempted && localError}<p class="input-local-error">{localError}</p>{/if}
   {#if result}<div class="input-result">{result.output_dir} に {result.case_count}件生成しました</div>{/if}
-  <div class="input-submit-row"><button class="primary-action" disabled={loading || inputGeneratorLoading}>{loading ? '生成中…' : '入力を生成'}</button></div>
+  <div class="input-submit-row"><button class="primary-action" class:is-busy={loading} disabled={loading || inputGeneratorLoading}>{loading ? '生成中…' : '入力を生成'}</button></div>
 </form>
 
 <style>

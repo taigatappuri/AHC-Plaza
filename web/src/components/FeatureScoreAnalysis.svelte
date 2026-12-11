@@ -2,6 +2,7 @@
   import { filterCaseResultsByFeatures } from '../lib/feature-filter'
   import { formatDuration, formatScore, statusLabel } from '../lib/formatters'
   import type { CaseResult, InputFeatureDefinition, FeatureConditionOperator, FeatureData } from '../lib/types'
+  import AppleSelect from './AppleSelect.svelte'
 
   type Condition = { id: number; feature: string; operator: FeatureConditionOperator; value?: number }
 
@@ -16,7 +17,7 @@
   let nextID = 1
   let featuresKey = ''
 
-  const label = (feature: InputFeatureDefinition) => feature.kind === 'cpp' ? `${feature.name} · C++` : `${feature.name} · ${feature.line}:${feature.column}`
+  const featureDescription = (feature: InputFeatureDefinition) => feature.kind === 'cpp' ? 'C++' : `${feature.line}:${feature.column}`
   const ready = (condition: Condition): condition is Condition & { value: number } =>
     typeof condition.value === 'number' && Number.isFinite(condition.value)
   const formatValue = (value?: number) => value == null ? '—' : value.toLocaleString('ja-JP', { maximumFractionDigits: 6 })
@@ -37,6 +38,8 @@
   }
 
   $: features = featureData?.features ?? []
+  $: featureOptions = features.map((feature) => ({ value: feature.name, label: feature.name, description: featureDescription(feature) }))
+  $: operatorOptions = operators.map((operator) => ({ value: operator, label: operator }))
   $: nextFeaturesKey = features.map((feature) => feature.name).join('\n')
   $: if (nextFeaturesKey !== featuresKey) {
     featuresKey = nextFeaturesKey
@@ -65,8 +68,8 @@
       {#each conditions as condition, index (condition.id)}
         <div class="condition">
           <span>{index + 1}</span>
-          <select bind:value={condition.feature} aria-label={`条件${index + 1}の特徴量`}>{#each features as feature}<option value={feature.name}>{label(feature)}</option>{/each}</select>
-          <select bind:value={condition.operator} aria-label={`条件${index + 1}の演算子`}>{#each operators as operator}<option value={operator}>{operator}</option>{/each}</select>
+          <AppleSelect bind:value={condition.feature} options={featureOptions} compact ariaLabel={`条件${index + 1}の特徴量`} />
+          <AppleSelect bind:value={condition.operator} options={operatorOptions} compact ariaLabel={`条件${index + 1}の演算子`} />
           <input type="number" step="any" bind:value={condition.value} aria-label={`条件${index + 1}の値`} />
           <button class="remove-action" onclick={() => removeCondition(condition.id)} aria-label={`条件${index + 1}を削除`}>削除</button>
         </div>

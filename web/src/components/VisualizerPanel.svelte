@@ -2,6 +2,7 @@
   import { onMount, tick } from 'svelte'
   import { errorMessage, requestJSON, requestText } from '../lib/api'
   import type { CaseResult, Run } from '../lib/types'
+  import AppleSelect from './AppleSelect.svelte'
 
   export let selectedRun: Run | null = null
   export let caseResults: CaseResult[] = []
@@ -219,10 +220,12 @@
     error = 'ビジュアライザの入力欄を取得できません'
   }
 
-  function handleCaseChange(event: Event) {
-    selectedCaseID = (event.currentTarget as HTMLSelectElement).value
+  function handleCaseValueChange(nextID: string) {
+    selectedCaseID = nextID
     pendingApply = false
   }
+
+  $: caseSelectOptions = caseResults.map((item) => ({ value: item.input_case_id, label: item.input_case_id, description: `seed ${item.seed}` }))
 </script>
 
 <section class="panel visualizer-panel">
@@ -249,25 +252,24 @@
         </div>
         <div class="visualizer-download-form">
           <input bind:value={visualizerURL} placeholder="https://img.atcoder.jp/ahc000/visualizer.html" aria-label="ビジュアライザURL" />
-          <button class="primary-action" type="button" onclick={downloadVisualizer} disabled={downloading}>{downloading ? '取得中…' : '取得'}</button>
+          <button class="primary-action" class:is-busy={downloading} type="button" onclick={downloadVisualizer} disabled={downloading}>{downloading ? '取得中…' : '取得'}</button>
         </div>
       {/if}
     </div>
   {:else}
     <div class="visualizer-toolbar">
       {#if !comparisonMode}
-        <label>
+        <div class="visualizer-case-field">
           <span class="field-label">ケース</span>
-          <select value={selectedCaseID} onchange={handleCaseChange} disabled={caseResults.length === 0}>
-            {#if caseResults.length === 0}
-              <option value="">ケースなし · seed 0</option>
-            {:else}
-              {#each caseResults as item}
-                <option value={item.input_case_id}>{item.input_case_id} · seed {item.seed}</option>
-              {/each}
-            {/if}
-          </select>
-        </label>
+          <AppleSelect
+            value={selectedCaseID}
+            options={caseSelectOptions}
+            placeholder="ケースなし"
+            disabled={caseResults.length === 0}
+            ariaLabel="ケース"
+            onChange={handleCaseValueChange}
+          />
+        </div>
       {/if}
       <div class="visualizer-meta"><span>seed</span><strong>{selectedSeed}</strong></div>
       <label class="visualizer-scale">

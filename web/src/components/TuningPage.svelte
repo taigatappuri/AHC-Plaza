@@ -3,6 +3,7 @@
   import { errorMessage, requestJSON } from '../lib/api'
   import { mergeTrialHistory, trialHistoryLimit, trialHistoryOffset } from '../lib/tuning-history.js'
   import type { TuneParameter, TuneScan, TuneStudy, TuneTrial, TuneEnvironment, TuneDetail } from '../lib/tuning'
+  import AppleSelect from './AppleSelect.svelte'
   import type { WorkersState } from '../lib/types'
   export let solvers: string[] = []
   export let workersState: WorkersState | null = null
@@ -30,6 +31,9 @@
   $: if (inputDir && inputDir !== countInput) { countInput = inputDir; const requested = inputDir; caseCount=null; void requestJSON<{count:number}>(`/api/tuning/input-count?input_dir=${encodeURIComponent(requested)}`).then(r => { if(inputDir===requested) caseCount=r.count }).catch(e=>message=errorMessage(e)) }
   $: if (!solver && solvers.length) solver = solvers[0]
   $: if (!inputDir && inputDirectories.length) inputDir = inputDirectories[0]
+  $: solverOptions = solvers.map((path) => ({ value: path, label: path }))
+  $: inputDirOptions = inputDirectories.map((path) => ({ value: path, label: path }))
+  $: studyOptions = studies.map((s) => ({ value: s.id, label: s.id, description: states[s.status] ?? s.status }))
   $: incomplete = parameters.length === 0 || !parameters.some(p => p.enabled) || parameters.some(p => p.enabled && (p.low == null || p.high == null || !Number.isFinite(p.low) || !Number.isFinite(p.high) || p.low > p.high))
   $: baseline = detail?.study.baseline_value ?? null
   $: bestIsBaseline = Boolean(detail?.study.best_run && detail.study.best_run === detail.study.baseline_run)
@@ -115,8 +119,8 @@
     <h2>新しいチューニング</h2>
     <p>チューニングしたいパラメータの行に <code>// @tune (下限値) (上限値) step=(刻み)</code> のコメントをつけてください</p>
     <div class="fields">
-      <label>ソース<select aria-label="ソース" bind:value={solver} onchange={() => { scan = null; parameters = [] }}><option value="">選択してください</option>{#each solvers as path}<option value={path}>{path}</option>{/each}</select></label>
-      <label>入力セット<select aria-label="入力セット" bind:value={inputDir}><option value="">選択してください</option>{#each inputDirectories as path}<option value={path}>{path}</option>{/each}</select></label>
+      <div class="select-field"><span class="select-label">ソース</span><AppleSelect ariaLabel="ソース" bind:value={solver} options={solverOptions} placeholder="選択してください" onChange={() => { scan = null; parameters = [] }} /></div>
+      <div class="select-field"><span class="select-label">入力セット</span><AppleSelect ariaLabel="入力セット" bind:value={inputDir} options={inputDirOptions} placeholder="選択してください" /></div>
       <button disabled={busy || inputsLoading} onclick={() => action(loadInputDirectories)}>入力セットを再読込</button>
       <button disabled={busy || !solver} onclick={detect}>パラメータを検出</button>
     </div>
@@ -124,7 +128,7 @@
     {#if scan}
       {#if previousParameters.length}<details open><summary>前回の保存時からソースが変更されています。以前の範囲は自動適用していません。</summary><div class="table-scroll"><table><thead><tr><th>名前</th><th>以前の宣言</th><th>現在の宣言</th><th>以前の範囲</th></tr></thead><tbody>{#each previousParameters as old}<tr><td>{old.name}</td><td>{old.type} = {old.token}</td><td>{scan.parameters.find(p=>p.name===old.name)?.token ?? '見つかりません'}</td><td>{old.low} ～ {old.high}</td></tr>{/each}</tbody></table></div></details>{/if}
       <div class="table-scroll"><table><thead><tr><th>探索</th><th>名前・型</th><th>デフォルト値</th><th>下限</th><th>上限</th><th>刻み</th><th>対数</th></tr></thead><tbody>
-        {#each parameters as p}<tr><td><input type="checkbox" aria-label={`${p.name}を探索`} bind:checked={p.enabled} /></td><td><button class="link" onclick={() => { const line = document.getElementById(`tune-source-${p.line}`); const block = line?.closest("details"); if (block) block.open = true; line?.scrollIntoView({ block: "center" }) }}>{p.name}</button><small>{p.type} · {p.line}行</small></td><td>{number(p.current)}</td>
+        {#each parameters as p}<tr><td><input type="checkbox" aria-label={`${p.name}を探索`} bind:checked={p.enabled} /></td><td><button class="link" onclick={() => { const line = document.getElementById(`tune-source-${p.line}`); const block = line?.closest("details"); if (block) block.open = true; line?.scrollIntoView({ block: "center" }) }}>{p.name}</button><small>{p.type} ({p.line}行)</small></td><td>{number(p.current)}</td>
           <td><input type="number" step="any" aria-label={`${p.name}の下限`} value={p.low ?? ''} oninput={e => { p.low = e.currentTarget.value === '' ? null : +e.currentTarget.value; parameters = parameters }} /></td>
           <td><input type="number" step="any" aria-label={`${p.name}の上限`} value={p.high ?? ''} oninput={e => { p.high = e.currentTarget.value === '' ? null : +e.currentTarget.value; parameters = parameters }} /></td>
           <td><input type="number" step="any" aria-label={`${p.name}の刻み`} disabled={p.log} value={p.step ?? ''} oninput={e => { p.step = e.currentTarget.value === '' ? null : +e.currentTarget.value; parameters = parameters }} /></td>
@@ -140,13 +144,13 @@
   </section>
 
   <section><div class="heading"><h2>保存したチューニング</h2><button onclick={() => action(loadStudies)}>一覧を更新</button></div>
-    <label>Study<select aria-label="Study" value={detail?.study.id ?? ''} onchange={e => action(() => selectStudy(e.currentTarget.value))}><option value="" disabled>選択してください</option>{#each studies as s}<option value={s.id}>{s.id} · {states[s.status] ?? s.status}</option>{/each}</select></label>
+    <div class="select-field"><span class="select-label">Study</span><AppleSelect ariaLabel="Study" value={detail?.study.id ?? ''} options={studyOptions} placeholder="選択してください" onChange={(nextID) => action(() => selectStudy(nextID))} /></div>
   </section>
   {#if detail}
     <section>
       <div class="heading"><h2>{states[detail.study.status] ?? detail.study.status}</h2><span>{detail.study.completed + detail.study.failed} / {detail.study.trials}候補</span></div>
       {#if detail.study.error}<p class="notice">{detail.study.error}</p>{#if detail.worker_log}<details><summary>Optunaのログ</summary><pre>{detail.worker_log}</pre></details>{/if}{/if}
-      <p>成功 {detail.study.completed} · 失敗 {detail.study.failed} · 経過時間 {Math.round(detail.study.elapsed)}秒 · 使用容量 {mb(detail.usage_bytes)}</p>
+      <div class="study-summary"><span>成功 {detail.study.completed}</span><span>失敗 {detail.study.failed}</span><span>経過 {Math.round(detail.study.elapsed)}秒</span><span>使用容量 {mb(detail.usage_bytes)}</span></div>
       <p>推定残り時間：{detail.study.completed + detail.study.failed > 0 ? `${Math.ceil(detail.study.elapsed / (detail.study.completed + detail.study.failed + 1) * Math.max(0, detail.study.trials - detail.study.completed - detail.study.failed))}秒（ビルドを含む概算）` : "デフォルト値の評価後に算出"}</p>
       <p>固定条件：{detail.manifest.request.solver} / {detail.manifest.request.input_dir} / {detail.manifest.prepared.inputs.length}ケース / 並列 {detail.manifest.request.threads} / {detail.manifest.request.timeout_ms} ms</p>
       <div class="metrics"><div>デフォルト値<strong>{number(detail.study.baseline_value)}</strong></div><div>{detail.study.best_run === detail.study.baseline_run ? '最良値' : '最良値'}<strong>{number(detail.study.best_value)}</strong></div><div>デフォルト値との差<strong>{baseline !== null && detail.study.best_value !== null ? number(detail.study.best_value - baseline) : '—'}</strong></div></div>
@@ -164,17 +168,28 @@
 
 <style>
   .tuning { max-width: 1180px; margin: 0 auto; display: grid; gap: 24px; }
-  section, .environment { border: 1px solid var(--rule); padding: 22px; background: var(--paper); }
+  .study-summary { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; color: var(--graphite-soft); }
+  section, .environment { border: 1px solid var(--rule); border-radius: 12px; padding: 22px; background: var(--paper); box-shadow: 0 1px 2px rgba(28, 32, 36, .04); }
   h2 { margin: 0 0 12px; font-size: 18px; }
   p { color: var(--pencil); font-size: 13px; line-height: 1.7; overflow-wrap: anywhere; }
-  label { display: grid; gap: 7px; font-size: 12px; min-width: 0; }
-  input:not([type=checkbox]), select { padding: 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--graphite); min-width: 0; width: 100%; box-sizing: border-box; }
+  label, .select-field { display: grid; gap: 7px; font-size: 12px; min-width: 0; }
+  input:not([type=checkbox]) { padding: 8px 11px; border: 1px solid var(--rule-strong); border-radius: var(--radius-control); background: var(--paper); color: var(--graphite); min-width: 0; width: 100%; box-sizing: border-box; }
   .fields, .actions, .heading { display: flex; flex-wrap: wrap; gap: 14px; align-items: end; margin: 16px 0; }
-  .fields label { flex: 1 1 200px; } .heading { justify-content: space-between; align-items: center; }
-  .inline-check { display: flex !important; align-items: center; gap: 8px; flex: 0 1 auto !important; }
-  button { padding: 8px 12px; border: 1px solid var(--rule); background: var(--paper-shade); color: var(--graphite); font-size: 12px; }
+  .fields label, .fields .select-field { flex: 1 1 200px; } .heading { justify-content: space-between; align-items: center; }
+  .inline-check { display: flex !important; align-items: center; gap: 10px; flex: 0 1 auto !important; cursor: pointer; }
+  button { padding: 8px 13px; border: 1px solid var(--rule-strong); border-radius: var(--radius-control); background: var(--paper-shade); color: var(--graphite); font-size: 12px; }
+  button:hover:not(:disabled) { background: #fff; border-color: color-mix(in srgb, var(--selection) 48%, var(--rule-strong)); transform: translateY(-1px); }
+  button:active:not(:disabled) { transform: scale(0.965); }
   input[type=checkbox] { width: 16px; height: 16px; min-height: 16px; padding: 0; margin: 0; }
-  button:disabled { opacity: .5; } .primary { background: var(--graphite); color: var(--paper); padding: 11px 20px; }
+  button:disabled { opacity: .48; }
+  .primary {
+    background: linear-gradient(180deg, color-mix(in srgb, var(--graphite) 90%, #fff) 0%, var(--graphite) 100%);
+    border-color: transparent;
+    color: var(--paper);
+    padding: 11px 20px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .18), 0 3px 10px -4px rgba(28, 32, 36, .35);
+  }
+  .primary:hover:not(:disabled) { background: #111417; border-color: transparent; }
   .trial-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
   .trial-actions button { flex: 0 0 auto; white-space: nowrap; }
   .trial-reason { margin: 8px 0 0; }

@@ -3,6 +3,12 @@
   import { errorMessage, requestJSON } from '../lib/api'
   import { cloneConfig, validateConfig } from '../lib/config-form'
   import type { ConfigData } from '../lib/types'
+  import AppleSelect from './AppleSelect.svelte'
+
+  const objectiveOptions = [
+    { value: 'max', label: '最大化', description: 'スコアが大きいほど良い' },
+    { value: 'min', label: '最小化', description: 'スコアが小さいほど良い' }
+  ]
 
   export let configData: ConfigData | null = null
   export let onSave: (config: ConfigData) => Promise<ConfigData> = async (config) => config
@@ -110,7 +116,7 @@
       <div class="settings-section-body">
         <div class="form-grid">
           <label>プロジェクト名<input bind:value={form.project.problem} class:invalid={validationErrors['project.problem']} /></label>
-          <label>目的<select bind:value={form.project.objective}><option value="max">最大化</option><option value="min">最小化</option></select></label>
+          <div class="select-field"><span class="select-field-label">目的</span><AppleSelect bind:value={form.project.objective} options={objectiveOptions} ariaLabel="目的" /></div>
         </div>
       </div>
     </section>
@@ -178,7 +184,12 @@
           {#each form.input_format.features as feature, index}
             <div class="feature-row">
               <input bind:value={feature.name} class:invalid={validationErrors[`input_format.features.${index}.name`]} placeholder="名前" aria-label={`派生特徴量${index + 1}の名前`} />
-              <select bind:value={feature.source} class:invalid={validationErrors[`input_format.features.${index}.source`]} aria-label={`派生特徴量${index + 1}のソース`}>{#if !featureSources.includes(feature.source)}<option value={feature.source}>{feature.source}</option>{/if}{#each featureSources as source}<option value={source}>{source}</option>{/each}</select>
+              <AppleSelect
+                bind:value={feature.source}
+                options={(!featureSources.includes(feature.source) && feature.source ? [feature.source, ...featureSources] : featureSources).map((source) => ({ value: source, label: source }))}
+                invalid={Boolean(validationErrors[`input_format.features.${index}.source`])}
+                ariaLabel={`派生特徴量${index + 1}のソース`}
+              />
               <input type="number" min="1" max="60000" bind:value={feature.timeout_ms} class:invalid={validationErrors[`input_format.features.${index}.timeout_ms`]} aria-label={`派生特徴量${index + 1}のタイムアウト`} />
               <button class="remove-action" type="button" onclick={() => form && (form.input_format.features = form.input_format.features.filter((_, itemIndex) => itemIndex !== index))}>削除</button>
             </div>
@@ -202,9 +213,8 @@
   .settings-section-body { min-width: 0; }
   .section-title h4 { margin: 0; color: var(--graphite); font-size: 13px; }
   .form-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
-  .form-grid label { display: grid; gap: 7px; color: var(--graphite-soft); font-size: 12px; }
-  .checkbox { display: flex !important; align-items: center; }
-  .checkbox input { width: 16px; min-height: 16px; }
+  .form-grid label, .form-grid .select-field { display: grid; gap: 7px; color: var(--graphite-soft); font-size: 12px; }
+  .checkbox { display: flex !important; align-items: center; gap: 10px; cursor: pointer; }
   .item-list { display: grid; gap: 8px; margin-top: 12px; }
   .variable-row, .feature-row { display: grid; gap: 8px; }
   .variable-row { grid-template-columns: 90px 90px 1fr 48px; }

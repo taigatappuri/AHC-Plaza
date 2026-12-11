@@ -36,6 +36,8 @@
   })
 
   let activeTab: Tab = 'overview'
+  let navDirection: 'none' | 'forward' | 'backward' | 'push' | 'pop' = 'none'
+  let transitionEpoch = 0
   let runs: Run[] = []
   let runsRefreshing = false
   let runListRequest = 0
@@ -285,14 +287,39 @@
     if (navigate) activeTab = 'detail'
   }
 
+  function navigateTo(nextTab: Tab, detailOpen?: boolean) {
+    const prevIdx = tabs.findIndex((t) => t.id === activeTab)
+    const nextIdx = tabs.findIndex((t) => t.id === nextTab)
+    if (nextTab === activeTab && detailOpen !== undefined && detailOpen !== showingRunDetail) {
+      navDirection = detailOpen ? 'push' : 'pop'
+      showingRunDetail = detailOpen
+      transitionEpoch += 1
+      return
+    }
+    if (nextTab !== activeTab) {
+      navDirection = nextIdx >= prevIdx ? 'forward' : 'backward'
+      activeTab = nextTab
+      if (detailOpen !== undefined) showingRunDetail = detailOpen
+      transitionEpoch += 1
+    }
+  }
+
   async function openRunDetail(run: Run) {
     try {
       await selectRun(run, false)
+      navDirection = 'push'
       showingRunDetail = true
       activeTab = 'detail'
+      transitionEpoch += 1
     } catch (error) {
       message = errorMessage(error)
     }
+  }
+
+  function closeRunDetail() {
+    navDirection = 'pop'
+    showingRunDetail = false
+    transitionEpoch += 1
   }
 
   async function refreshLogs(runId: string) {
@@ -406,7 +433,7 @@
   }
 
   async function configureInputFormat() {
-    activeTab = 'settings'
+    navigateTo('settings')
     await tick()
     document.getElementById('config-input-format')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
@@ -457,12 +484,14 @@
     {tabs}
     activeTab={activeTab}
     problem={configData?.project.problem ?? ''}
-    onNavigate={(tab) => { activeTab = tab; if (tab === 'detail') showingRunDetail = false }}
+    onNavigate={(tab) => navigateTo(tab, tab === 'detail' ? false : undefined)}
   />
 
   <main class="main-content">
     <header class="page-heading">
-      <h1>{currentPageTitle}</h1>
+      {#key currentPageTitle}
+        <h1 class="heading-swap">{currentPageTitle}</h1>
+      {/key}
       {#if activeTab === 'compare' || (activeTab === 'detail' && !showingRunDetail)}
         <button class="context-action" type="button" onclick={refreshRuns} disabled={runsRefreshing}>{runsRefreshing ? '更新中…' : '更新'}</button>
       {/if}
@@ -471,31 +500,42 @@
     <div>
       {#if message}<div class="notice">{message}</div>{/if}
 
-      {#if activeTab === 'overview'}
-        <RunCommand bind:solver {solvers} {solverLoading} {solverError} onRefreshSolvers={loadSolvers} {inputDirectories} inputRoot={configData?.execution.default_input_dir ?? 'ahc-plaza/inputs'} {inputDirectoryLoading} {inputDirectoryError} onRefreshInputDirectories={loadInputDirectories} bind:inputDir bind:threads bind:timeoutMilliseconds bind:comment bind:executionTarget {enabledWorkerCount} scheduleMode={workersState?.settings.default_schedule_mode ?? 'deterministic'} timeScaling={workersState?.settings.time_scaling ?? false} {runProgress} {loading} defaultsAvailable={configData !== null} onConfigureWorkers={() => activeTab = 'workers'} onResetDefaults={resetRunDefaults} onSubmit={startRun} />
-        <section class="recent-runs">
-          <header class="section-heading"><h2>直近の実行履歴</h2><button class="context-action" type="button" onclick={refreshRuns} disabled={runsRefreshing}>{runsRefreshing ? '更新中…' : '更新'}</button></header>
-          <RunTable runs={runs.slice(0, 5)} selectedRunId={selectedRun?.id ?? ''} compact onSelect={openRunDetail} />
-        </section>
+      {#if activeTab !== 'workers'}
+        {#key `${activeTab}:${activeTab === 'detail' ? showingRunDetail : ''}:${transitionEpoch}`}
+          <div class="view-stage" class:dir-forward={navDirection === 'forward'} class:dir-backward={navDirection === 'backward'} class:dir-push={navDirection === 'push'} class:dir-pop={navDirection === 'pop'}>
+            {#if activeTab === 'overview'}
+              <RunCommand bind:solver {solvers} {solverLoading} {solverError} onRefreshSolvers={loadSolvers} {inputDirectories} inputRoot={configData?.execution.default_input_dir ?? 'ahc-plaza/inputs'} {inputDirectoryLoading} {inputDirectoryError} onRefreshInputDirectories={loadInputDirectories} bind:inputDir bind:threads bind:timeoutMilliseconds bind:comment bind:executionTarget {enabledWorkerCount} scheduleMode={workersState?.settings.default_schedule_mode ?? 'deterministic'} timeScaling={workersState?.settings.time_scaling ?? false} {runProgress} {loading} defaultsAvailable={configData !== null} onConfigureWorkers={() => navigateTo('workers')} onResetDefaults={resetRunDefaults} onSubmit={startRun} />
+              <section class="recent-runs">
+                <header class="section-heading"><h2>直近の実行履歴</h2><button class="context-action" type="button" onclick={refreshRuns} disabled={runsRefreshing}>{runsRefreshing ? '更新中…' : '更新'}</button></header>
+                <RunTable runs={runs.slice(0, 5)} objective={configData?.project.objective ?? 'max'} compact onSelect={openRunDetail} />
+              </section>
 
-      {:else if activeTab === 'tuning'}
-        <TuningPage {solvers} {workersState} objective={configData?.project.objective ?? 'max'} onOpenRun={openTuningRun} onCompare={compareTuningRuns} />
-      {:else if activeTab === 'input'}
-        <InputCreatePage generators={inputGenerators} {inputGeneratorLoading} error={inputGeneratorError} result={inputGenerationResult} defaultOutputDir={configData?.execution.default_input_dir ?? 'ahc-plaza/inputs'} loading={inputGenerating} onGenerate={generateInputCases} />
-      {:else if activeTab === 'detail'}
-        {#if showingRunDetail}
-          <RunDetail {selectedRun} {caseResults} {runStatistics} {featureData} {source} {logs} {runError} onCancel={cancelRun} onBack={() => showingRunDetail = false} onUpdateComment={updateRunComment} onConfigureInputFormat={configureInputFormat} />
-        {:else}
-          <label class="history-tuning-toggle"><input type="checkbox" bind:checked={includeTuning} onchange={refreshRuns} /> チューニング時の実行も含む</label>
-          <RunTable bind:query={runQuery} {runs} selectedRunId={selectedRun?.id ?? ''} onSelect={openRunDetail} />
-        {/if}
-      {:else if activeTab === 'compare'}
-        <ComparePage bind:compareA bind:compareB bind:conditions={compareConditions} {runs} {comparison} error={comparisonError} features={analysisFeatures} objective={configData?.project.objective ?? 'max'} loading={comparisonRequest !== null} onCompare={compareRuns} onInvalidate={editComparison} onConfigureInputFormat={configureInputFormat} />
-      {:else if activeTab === 'settings'}
-        <SettingsPage {configData} onSave={saveConfig} />
+            {:else if activeTab === 'tuning'}
+              <TuningPage {solvers} {workersState} objective={configData?.project.objective ?? 'max'} onOpenRun={openTuningRun} onCompare={compareTuningRuns} />
+            {:else if activeTab === 'input'}
+              <InputCreatePage generators={inputGenerators} {inputGeneratorLoading} error={inputGeneratorError} result={inputGenerationResult} defaultOutputDir={configData?.execution.default_input_dir ?? 'ahc-plaza/inputs'} loading={inputGenerating} onGenerate={generateInputCases} />
+            {:else if activeTab === 'detail'}
+              {#if showingRunDetail}
+                <RunDetail {selectedRun} {caseResults} {runStatistics} {featureData} {source} {logs} {runError} onCancel={cancelRun} onBack={closeRunDetail} onUpdateComment={updateRunComment} onConfigureInputFormat={configureInputFormat} />
+              {:else}
+                <label class="history-tuning-toggle"><input type="checkbox" bind:checked={includeTuning} onchange={refreshRuns} /> チューニング時の実行も含む</label>
+                <RunTable bind:query={runQuery} {runs} objective={configData?.project.objective ?? 'max'} onSelect={openRunDetail} />
+              {/if}
+            {:else if activeTab === 'compare'}
+              <ComparePage bind:compareA bind:compareB bind:conditions={compareConditions} {runs} {comparison} error={comparisonError} features={analysisFeatures} objective={configData?.project.objective ?? 'max'} loading={comparisonRequest !== null} onCompare={compareRuns} onInvalidate={editComparison} onConfigureInputFormat={configureInputFormat} />
+            {:else if activeTab === 'settings'}
+              <SettingsPage {configData} onSave={saveConfig} />
+            {/if}
+          </div>
+        {/key}
       {/if}
       {#if workersOpened}
-        <div hidden={activeTab !== 'workers'}>
+        <div
+          hidden={activeTab !== 'workers'}
+          class="view-stage"
+          class:dir-forward={activeTab === 'workers' && navDirection === 'forward'}
+          class:dir-backward={activeTab === 'workers' && navDirection === 'backward'}
+        >
           <WorkersPanel {workersState} onRefresh={loadWorkers} />
         </div>
       {/if}
