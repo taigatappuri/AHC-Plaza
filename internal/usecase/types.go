@@ -25,6 +25,7 @@ type RunRequest struct {
 	Distributed         bool                          `json:"distributed"`
 	IncludeLocal        *bool                         `json:"include_local,omitempty"`
 	WorkerIDsFixed      bool                          `json:"-"` // 固定済みの空リストはローカルのみに割り当てる。
+	WorkerSettings      distributed.WorkerSettings    `json:"-"`
 	WorkerIDs           []string                      `json:"worker_ids,omitempty"`
 	ScheduleMode        string                        `json:"schedule_mode,omitempty"`
 	TimeScaling         *bool                         `json:"time_scaling,omitempty"`

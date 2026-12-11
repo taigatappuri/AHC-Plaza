@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/taigatappuri/AHC-Plaza/internal/distributed"
@@ -14,6 +15,40 @@ import (
 	"github.com/taigatappuri/AHC-Plaza/internal/project"
 	"github.com/taigatappuri/AHC-Plaza/internal/store"
 )
+
+func TestDistributedRunRejectsChangesToSavedWorkerSettings(t *testing.T) {
+	root := newTestProject(t, "exit 1")
+	path := filepath.Join(root, "workers.toml")
+	cfg := distributed.DefaultWorkersConfig()
+	cfg.Settings.IncludeLocal = false
+	initial := distributed.WorkerNode{
+		ID: "remote-a", URL: "http://127.0.0.1:1", Threads: 1,
+		SpeedFactor: 1, SpeedFactorMode: distributed.SpeedFactorManual, Enabled: true,
+	}
+	cfg.Workers = []distributed.WorkerNode{initial}
+	fixed := cfg.SnapshotWorkerSettings(cfg.Workers)
+	for name, change := range map[string]func(*distributed.WorkerNode){
+		"接続先":   func(node *distributed.WorkerNode) { node.URL = "http://127.0.0.1:2" },
+		"スレッド数": func(node *distributed.WorkerNode) { node.Threads = 2 },
+		"速度係数":  func(node *distributed.WorkerNode) { node.SpeedFactor = 2 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg.Workers[0] = initial
+			change(&cfg.Workers[0])
+			if _, err := distributed.SaveWorkersConfig(path, cfg); err != nil {
+				t.Fatal(err)
+			}
+			summary, err := ExecuteRun(context.Background(), RunRequest{
+				ConfigPath: filepath.Join(root, "ahc-plaza.toml"), Solver: "solver/hoge.cpp",
+				InputDir: "ahc-plaza/inputs/cases", Distributed: true,
+				WorkersConfigPath: path, WorkerIDs: []string{initial.ID}, WorkerIDsFixed: true, WorkerSettings: fixed,
+			})
+			if err == nil || !strings.Contains(err.Error(), "開始時と異なります") || summary.RunID != "" {
+				t.Fatalf("登録設定が変わったRunを実行前に停止できませんでした: %+v, %v", summary, err)
+			}
+		})
+	}
+}
 
 func TestExecuteRunDistributedWithSQLitePersistence(t *testing.T) {
 	if _, err := exec.LookPath("pahcer"); err != nil {

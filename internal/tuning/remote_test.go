@@ -19,7 +19,7 @@ func TestDistributedStudyKeepsResolvedSettingsOnResume(t *testing.T) {
 	cfg.Settings.TimeScaling = true
 	cfg.Settings.DefaultScheduleMode = distributed.ScheduleModeDynamic
 	cfg.Workers = []distributed.WorkerNode{
-		{ID: "alpha", URL: "http://alpha", Enabled: true},
+		{ID: "alpha", URL: "http://alpha", Token: "auth-before", Enabled: true},
 		{ID: "beta", URL: "http://beta"},
 	}
 	save := func() {
@@ -30,11 +30,12 @@ func TestDistributedStudyKeepsResolvedSettingsOnResume(t *testing.T) {
 	}
 	save()
 	start := StartRequest{WorkersConfigPath: path, Distributed: true}
-	if err := start.resolveWorkers(false); err != nil {
+	saved, err := start.resolveWorkers(false)
+	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := json.Marshal(start)
-	if err != nil || strings.Contains(string(data), path) {
+	data, err := json.Marshal(Manifest{Request: start, WorkerSettings: saved})
+	if err != nil || strings.Contains(string(data), path) || strings.Contains(string(data), "auth-before") || strings.Contains(string(data), "http://alpha") {
 		t.Fatalf("Studyの保存条件が不正: %s (%v)", data, err)
 	}
 
@@ -42,15 +43,28 @@ func TestDistributedStudyKeepsResolvedSettingsOnResume(t *testing.T) {
 	cfg.Settings.TimeScaling = false
 	cfg.Settings.DefaultScheduleMode = distributed.ScheduleModeDeterministic
 	cfg.Workers[0].Enabled = false
+	cfg.Workers[0].Token = "auth-after"
 	cfg.Workers[1].Enabled = true
 	save()
-	var resume StartRequest
-	if err := json.Unmarshal(data, &resume); err != nil {
+	var manifest Manifest
+	if err := json.Unmarshal(data, &manifest); err != nil {
 		t.Fatal(err)
 	}
+	resume := manifest.Request
 	resume.WorkersConfigPath = path
-	if err := resume.resolveWorkers(true); err != nil {
+	current, err := resume.resolveWorkers(true)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if err := manifest.WorkerSettings.Verify(current); err != nil {
+		t.Fatal(err)
+	}
+	var legacy distributed.WorkerSettings
+	if err := legacy.Verify(current); err == nil || !strings.Contains(err.Error(), "保存されていません") {
+		t.Fatalf("設定のない旧リモートStudyの再開判定: %v", err)
+	}
+	if err := legacy.Verify(nil); err != nil {
+		t.Fatalf("旧ローカルStudyの再開判定: %v", err)
 	}
 	if !slices.Equal(resume.WorkerIDs, []string{"alpha"}) || *resume.IncludeLocal || !*resume.TimeScaling || resume.ScheduleMode != distributed.ScheduleModeDynamic {
 		t.Fatalf("再開時に分散条件が変わりました: %+v", resume)
@@ -58,18 +72,18 @@ func TestDistributedStudyKeepsResolvedSettingsOnResume(t *testing.T) {
 
 	cfg.Workers = cfg.Workers[1:]
 	save()
-	if err := resume.resolveWorkers(true); err == nil {
+	if _, err := resume.resolveWorkers(true); err == nil {
 		t.Fatal("保存した計算資源を削除すると別のノードに置き換わります")
 	}
 }
 
 func TestDistributedStudyRejectsEmptyRemoteSet(t *testing.T) {
 	request := StartRequest{Distributed: true, WorkersConfigPath: filepath.Join(t.TempDir(), "workers.toml")}
-	if err := request.resolveWorkers(false); err == nil {
+	if _, err := request.resolveWorkers(false); err == nil {
 		t.Fatal("参加するリモートがない分散チューニングを開始できました")
 	}
 	request.Distributed = false
-	if err := request.resolveWorkers(false); err != nil {
+	if _, err := request.resolveWorkers(false); err != nil {
 		t.Fatalf("ローカルのみの実行に計算資源設定が要求されました: %v", err)
 	}
 }
@@ -84,7 +98,7 @@ func TestLegacyLocalOnlyDistributedStudyCanResume(t *testing.T) {
 	}
 	request := StartRequest{WorkersConfigPath: path, Distributed: true}
 	request.restoreLegacyWorkers([]domain.CaseResult{{WorkerID: "local"}})
-	if err := request.resolveWorkers(true); err != nil {
+	if _, err := request.resolveWorkers(true); err != nil {
 		t.Fatal(err)
 	}
 	if !request.Distributed || request.IncludeLocal == nil || !*request.IncludeLocal || len(request.WorkerIDs) != 0 {
@@ -96,7 +110,7 @@ func TestLegacyLocalOnlyDistributedStudyCanResume(t *testing.T) {
 	}
 	includeLocal := false
 	request.IncludeLocal = &includeLocal
-	if err := request.resolveWorkers(true); err == nil {
+	if _, err := request.resolveWorkers(true); err == nil {
 		t.Fatal("リモート専用の旧Studyに参加するノードがありません")
 	}
 }

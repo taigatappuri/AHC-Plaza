@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/taigatappuri/AHC-Plaza/internal/config"
+	"github.com/taigatappuri/AHC-Plaza/internal/distributed"
 	"github.com/taigatappuri/AHC-Plaza/internal/domain"
 	"github.com/taigatappuri/AHC-Plaza/internal/store"
 	"github.com/taigatappuri/AHC-Plaza/internal/tuning/params"
@@ -67,6 +68,8 @@ type Manifest struct {
 	Parameters       []params.Parameter  `json:"parameters"`
 	Files            map[string]string   `json:"files"`
 	Tools            map[string]string   `json:"tools"`
+
+	WorkerSettings distributed.WorkerSettings `json:"worker_settings,omitempty"`
 }
 type activity struct {
 	cancel       context.CancelFunc
@@ -216,7 +219,8 @@ func (m *Manager) Start(ctx context.Context, r StartRequest) (domain.TuningStudy
 	if !info.Available {
 		return s, fmt.Errorf("Python環境を同梱した配布ビルドが必要です")
 	}
-	if e := r.resolveWorkers(false); e != nil {
+	workerSettings, e := r.resolveWorkers(false)
+	if e != nil {
 		return s, e
 	}
 	scan, e := m.Scan(r.Solver)
@@ -272,6 +276,7 @@ func (m *Manager) Start(ctx context.Context, r StartRequest) (domain.TuningStudy
 	p.CompilerVersion = "see tuning manifest v3"
 	p.PahcerVersion = "see tuning manifest v3"
 	manifest := Manifest{Python: info.Python, Optuna: info.Optuna, ParserVersion: params.Version, ObjectiveVersion: "raw-mean-v1", CaseExecVersion: caseExecCompatibilityVersion, Version: 3, WorkerHash: workerHash(), RuntimeHash: info.SHA256, PlazaVersion: m.Version, Prepared: p, Request: r, SourceHash: scan.Hash, Parameters: ps, Files: files, Tools: inspection.Tools}
+	manifest.WorkerSettings = workerSettings
 	b, e := json.MarshalIndent(manifest, "", "  ")
 	if e != nil {
 		return s, e
@@ -329,7 +334,11 @@ func (m *Manager) Resume(ctx context.Context, id string, additional int, workers
 		}
 		v.Request.restoreLegacyWorkers(results)
 	}
-	if e := v.Request.resolveWorkers(true); e != nil {
+	current, e := v.Request.resolveWorkers(true)
+	if e != nil {
+		return s, e
+	}
+	if e = v.WorkerSettings.Verify(current); e != nil {
 		return s, e
 	}
 	if e = m.verify(ctx, s, v); e != nil {
@@ -755,6 +764,7 @@ func (m *Manager) evaluate(ctx context.Context, s domain.TuningStudy, v Manifest
 		IncludeLocal:        v.Request.IncludeLocal,
 		WorkerIDs:           v.Request.WorkerIDs,
 		WorkerIDsFixed:      true,
+		WorkerSettings:      v.WorkerSettings,
 		ScheduleMode:        v.Request.ScheduleMode,
 		TimeScaling:         v.Request.TimeScaling,
 	}, m.Store)

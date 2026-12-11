@@ -49,6 +49,12 @@ func executeDistributedRun(
 	if err != nil {
 		return RunSummary{}, err
 	}
+	if request.WorkerSettings != nil {
+		// 確認したものと同じ登録情報でクライアントを作り、試行の途中で接続先が変わるのを防ぐ。
+		if err := request.WorkerSettings.Verify(wCfg.SnapshotWorkerSettings(selectedNodes)); err != nil {
+			return RunSummary{}, err
+		}
+	}
 	workers := make([]distributed.Worker, 0, len(selectedNodes)+1)
 	if includeLocal {
 		localThreads := request.Threads
