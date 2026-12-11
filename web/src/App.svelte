@@ -432,7 +432,7 @@
         </section>
 
       {:else if activeTab === 'tuning'}
-        <TuningPage {solvers} objective={configData?.project.objective ?? 'max'} onOpenRun={openTuningRun} onCompare={compareTuningRuns} />
+        <TuningPage {solvers} {workersState} objective={configData?.project.objective ?? 'max'} onOpenRun={openTuningRun} onCompare={compareTuningRuns} />
       {:else if activeTab === 'input'}
         <InputCreatePage generators={inputGenerators} {inputGeneratorLoading} error={inputGeneratorError} result={inputGenerationResult} defaultOutputDir={configData?.execution.default_input_dir ?? 'ahc-plaza/inputs'} loading={inputGenerating} onGenerate={generateInputCases} />
       {:else if activeTab === 'detail'}

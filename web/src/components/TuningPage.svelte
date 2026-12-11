@@ -3,7 +3,9 @@
   import { errorMessage, requestJSON } from '../lib/api'
   import { mergeTrialHistory, trialHistoryLimit, trialHistoryOffset } from '../lib/tuning-history.js'
   import type { TuneParameter, TuneScan, TuneStudy, TuneTrial, TuneEnvironment, TuneDetail } from '../lib/tuning'
+  import type { WorkersState } from '../lib/types'
   export let solvers: string[] = []
+  export let workersState: WorkersState | null = null
   let inputDirectories: string[] = [], inputsLoading = false
   export let objective = 'max'
   export let onOpenRun: (id: string) => void = () => {}
@@ -11,6 +13,13 @@
 
   let solver = '', inputDir = '', trials = 100, threads = 0, timeoutMS = 0, seed = 42
   let distributed = false, includeLocal = true, timeScaling = false
+  let defaultsLoaded = false
+  $: if (workersState && !defaultsLoaded) {
+    includeLocal = workersState.settings.include_local
+    timeScaling = workersState.settings.time_scaling
+    defaultsLoaded = true
+  }
+  $: noWorkers = distributed && (!workersState || (!includeLocal && !workersState.workers.some(w => w.enabled)))
   let scan: TuneScan | null = null, parameters: TuneParameter[] = [], environment: TuneEnvironment | null = null
   let studies: TuneStudy[] = [], detail: TuneDetail | null = null, rows: TuneTrial[] = [], history: TuneTrial[] = []
   let message = '', busy = false, page = 0, additional = 0
@@ -125,7 +134,8 @@
     {/if}
     <div class="fields"><label>試行回数<input type="number" min="1" max="10000" bind:value={trials} /></label><p>目的：{objective === 'min' ? '最小化' : '最大化'}</p></div>
     <details><summary>詳細設定</summary><div class="fields"><label>ケース並列数（0＝自動）<input type="number" min="0" max="256" bind:value={threads} /></label><label>タイムアウト(ミリ秒)（0＝設定値）<input type="number" min="0" bind:value={timeoutMS} /></label><label>Optuna seed<input type="number" min="0" bind:value={seed} /></label></div><div class="fields"><label class="inline-check"><input type="checkbox" bind:checked={distributed} /> 登録済みの計算資源で分散実行する</label>{#if distributed}<label class="inline-check"><input type="checkbox" bind:checked={includeLocal} /> ローカルも参加させる</label><label class="inline-check"><input type="checkbox" bind:checked={timeScaling} /> 時間スケーリング（速度比補正）</label>{/if}</div></details>
-    <button class="primary" disabled={busy || active || incomplete || !environment?.available || !inputDir || !trials || caseCount === 0} onclick={start}>{busy ? '準備中…' : 'チューニングを開始'}</button>
+    {#if noWorkers}<p>分散実行に参加する計算資源を有効にしてください。</p>{/if}
+    <button class="primary" disabled={busy || active || incomplete || !environment?.available || !inputDir || !trials || caseCount === 0 || noWorkers} onclick={start}>{busy ? '準備中…' : 'チューニングを開始'}</button>
   </section>
 
   <section><div class="heading"><h2>保存したチューニング</h2><button onclick={() => action(loadStudies)}>一覧を更新</button></div>
