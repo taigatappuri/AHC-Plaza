@@ -56,6 +56,7 @@ type CaseResult struct {
 	OutputPath    string        `json:"output_path"`
 	ErrorMessage  string        `json:"error_message,omitempty"`
 	WorkerName    string        `json:"worker_name,omitempty"`
+	WorkerID      string        `json:"worker_id,omitempty"`
 }
 
 // RunWithStats はで使う集約済みの統計値です。

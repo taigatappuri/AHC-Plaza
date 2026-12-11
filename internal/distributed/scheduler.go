@@ -596,6 +596,7 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 							OutputPath:    relToSlash(opts.ProjectRoot, outPath),
 							ErrorMessage:  outcome.ErrorMessage,
 							WorkerName:    pw.worker.Name(),
+							WorkerID:      wid,
 						}
 					}
 					resultMu.Unlock()

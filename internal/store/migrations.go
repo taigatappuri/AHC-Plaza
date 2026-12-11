@@ -55,6 +55,7 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
   output_path TEXT NOT NULL,
   error_message TEXT NOT NULL,
   worker_name TEXT NOT NULL DEFAULT '',
+  worker_id TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (run_id, input_case_id),
   FOREIGN KEY (run_id) REFERENCES runs(id)
 )`,
@@ -105,6 +106,9 @@ ON CONFLICT(name) DO UPDATE SET next_number = MAX(next_number, excluded.next_num
 		return err
 	}
 	if err := s.ensureColumn(ctx, "cases", "worker_name", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn(ctx, "cases", "worker_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, `

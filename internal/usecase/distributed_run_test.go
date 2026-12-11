@@ -140,7 +140,7 @@ measure_time = true
 		t.Fatalf("expected 4 results, got %d", len(results))
 	}
 	for i, r := range results {
-		if r.WorkerName != "remote-a" || r.Score != float64((i+2)*50) || r.Status != "succeeded" {
+		if r.WorkerName != "remote-a" || r.WorkerID != "remote-a" || r.Score != float64((i+2)*50) || r.Status != "succeeded" {
 			t.Fatalf("unexpected case %d: %+v", i, r)
 		}
 		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(r.OutputPath))); err != nil {

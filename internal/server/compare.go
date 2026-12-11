@@ -124,7 +124,19 @@ func summarizeWorkerComparison(casesA, casesB []domain.CaseResult) comparisonWor
 		wb := normalizeWorker(b.WorkerName)
 		summary.WorkersA[wa]++
 		summary.WorkersB[wb]++
-		if wa != wb {
+		// 従来のローカル Run はワーカー名・ID がどちらも空で保存されている。
+		idA, idB := a.WorkerID, b.WorkerID
+		if idA == "" && a.WorkerName == "" {
+			idA = "local"
+		}
+		if idB == "" && b.WorkerName == "" {
+			idB = "local"
+		}
+		mismatch := wa != wb
+		if idA != "" && idB != "" {
+			mismatch = idA != idB
+		}
+		if mismatch {
 			summary.MismatchedCaseCount++
 		}
 	}

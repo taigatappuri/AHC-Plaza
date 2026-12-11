@@ -58,6 +58,7 @@ export type CaseResult = {
   execution_time_ns: number
   status: string
   worker_name?: string
+  worker_id?: string
 }
 
 export type ConfigData = {

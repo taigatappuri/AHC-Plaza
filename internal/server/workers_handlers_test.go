@@ -109,3 +109,21 @@ func TestWorkersAPIAndCompareWorkerMismatch(t *testing.T) {
 		t.Fatalf("expected 1 mismatched case, got %+v", summary)
 	}
 }
+
+func TestCompareRenamedAndIdenticallyNamedWorkers(t *testing.T) {
+	a := []domain.CaseResult{
+		{InputCaseID: "0", WorkerID: "node-a", WorkerName: "before"},
+		{InputCaseID: "1", WorkerID: "node-a", WorkerName: "same"},
+		{InputCaseID: "2"},
+	}
+	b := []domain.CaseResult{
+		{InputCaseID: "0", WorkerID: "node-a", WorkerName: "after"},
+		{InputCaseID: "1", WorkerID: "node-b", WorkerName: "same"},
+		{InputCaseID: "2", WorkerID: "node-b", WorkerName: "local"},
+	}
+	for i, want := range []int{0, 1, 1} {
+		if got := summarizeWorkerComparison(a[i:i+1], b[i:i+1]).MismatchedCaseCount; got != want {
+			t.Errorf("case %d: mismatches=%d, want %d", i, got, want)
+		}
+	}
+}

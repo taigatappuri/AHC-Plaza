@@ -25,7 +25,7 @@ func (s *SQLiteStore) FinalizeRun(ctx context.Context, id string, status domain.
 			return nil
 		}
 		for _, r := range results {
-			if _, e := tx.ExecContext(ctx, `INSERT OR REPLACE INTO cases (run_id,input_case_id,seed,input_path,score,execution_time_ns,status,stdout_path,stderr_path,output_path,error_message,worker_name) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, r.RunID, r.InputCaseID, r.Seed, r.InputPath, r.Score, r.ExecutionTime.Nanoseconds(), r.Status, r.StdoutPath, r.StderrPath, r.OutputPath, r.ErrorMessage, r.WorkerName); e != nil {
+			if _, e := tx.ExecContext(ctx, `INSERT OR REPLACE INTO cases (run_id,input_case_id,seed,input_path,score,execution_time_ns,status,stdout_path,stderr_path,output_path,error_message,worker_name,worker_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, r.RunID, r.InputCaseID, r.Seed, r.InputPath, r.Score, r.ExecutionTime.Nanoseconds(), r.Status, r.StdoutPath, r.StderrPath, r.OutputPath, r.ErrorMessage, r.WorkerName, r.WorkerID); e != nil {
 				return e
 			}
 		}
