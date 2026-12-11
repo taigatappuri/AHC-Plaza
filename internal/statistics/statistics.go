@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 	"sort"
 
 	"github.com/taigatappuri/AHC-Plaza/internal/domain"
@@ -96,14 +97,23 @@ type bootstrapTResult struct {
 	High   float64
 }
 
+// ExcludedStatuses は、スコア集計から除外するケース状態を返します。
+func ExcludedStatuses(includeInvalid bool) []string {
+	if includeInvalid {
+		return nil
+	}
+	return []string{"wa", "tle"}
+}
+
 // FilterInvalid は、設定に応じてWAとTLEのケースを統計対象から除外します。
 func FilterInvalid(results []domain.CaseResult, includeInvalid bool) []domain.CaseResult {
-	if includeInvalid {
+	excluded := ExcludedStatuses(includeInvalid)
+	if len(excluded) == 0 {
 		return results
 	}
 	filtered := make([]domain.CaseResult, 0, len(results))
 	for _, result := range results {
-		if result.Status != "wa" && result.Status != "tle" {
+		if !slices.Contains(excluded, result.Status) {
 			filtered = append(filtered, result)
 		}
 	}

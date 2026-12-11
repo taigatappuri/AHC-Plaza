@@ -27,6 +27,7 @@ export type InputGenerateResult = {
 }
 
 export type RunStatistics = {
+  excluded_statuses?: string[]
   case_count: number
   average_score: number
   min_score: number

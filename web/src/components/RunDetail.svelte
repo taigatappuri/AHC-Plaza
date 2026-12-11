@@ -53,7 +53,8 @@
         : left.execution_time_ns - right.execution_time_ns
     return caseSortDirection === 'asc' ? comparison : -comparison
   })
-  $: distributionCaseResults = scoreDistributionCaseResults(caseResults, filteredCaseResults)
+  $: scoredCases = caseResults.filter((item) => !runStatistics?.excluded_statuses?.includes(item.status))
+  $: distributionCaseResults = scoreDistributionCaseResults(scoredCases, filteredCaseResults)
 
   function sortCases(key: CaseSortKey) {
     if (caseSortKey === key) {
@@ -171,11 +172,11 @@
       <div><dt>中央値</dt><dd>{hasStatistics ? formatScore(displayedStatistics?.median_score) : '—'}</dd></div>
       <div><dt>標準偏差</dt><dd>{hasStatistics ? formatScore(displayedStatistics?.stddev_score) : '—'}</dd></div>
       <div><dt>平均時間</dt><dd>{hasStatistics ? duration(displayedStatistics?.average_execution_time_ns) : '—'}</dd></div>
-      <div><dt>ケース</dt><dd>{hasStatistics ? displayedStatistics?.case_count : '—'}</dd></div>
+      <div><dt>ケース</dt><dd>{displayedStatistics?.case_count ?? '—'}</dd></div>
     </dl>
   </section>
   <ScoreDistributionChart caseResults={distributionCaseResults} />
-  <FeatureScoreAnalysis {caseResults} {featureData} onSelectCase={selectCase} {onConfigureInputFormat} onFilteredCaseResultsChange={updateFilteredCaseResults} />
+  <FeatureScoreAnalysis caseResults={scoredCases} {featureData} onSelectCase={selectCase} {onConfigureInputFormat} onFilteredCaseResultsChange={updateFilteredCaseResults} />
   <div class="detail-grid">
     <div class="panel case-panel"><div class="panel-header"><h2>ケース</h2><div class="case-panel-meta"><span class="count-badge">{caseResults.length}件</span></div></div><div class="case-table-wrap"><table><thead><tr><th aria-sort={caseSortAriaValue('name')}><button class="case-sort-button" type="button" aria-label={`${caseSortLabels.name}を${nextCaseSortDirection('name')}でソート`} onclick={() => sortCases('name')}>{caseSortLabels.name}<span class="case-sort-indicator" aria-hidden="true">{caseSortIndicator('name')}</span></button></th><th aria-sort={caseSortAriaValue('score')}><button class="case-sort-button" type="button" aria-label={`${caseSortLabels.score}を${nextCaseSortDirection('score')}でソート`} onclick={() => sortCases('score')}>{caseSortLabels.score}<span class="case-sort-indicator" aria-hidden="true">{caseSortIndicator('score')}</span></button></th><th aria-sort={caseSortAriaValue('time')}><button class="case-sort-button" type="button" aria-label={`${caseSortLabels.time}を${nextCaseSortDirection('time')}でソート`} onclick={() => sortCases('time')}>{caseSortLabels.time}<span class="case-sort-indicator" aria-hidden="true">{caseSortIndicator('time')}</span></button></th>{#if hasWorkerNames}<th>計算資源</th>{/if}<th>状態</th></tr></thead><tbody>{#each displayedCaseResults as item}<tr class="case-row" class:selected={selectedCaseID === item.input_case_id} role="button" tabindex="0" aria-pressed={selectedCaseID === item.input_case_id} title="ビジュアライザでケースを表示" onclick={() => selectCase(item.input_case_id)} onkeydown={(event) => handleCaseRowKeydown(event, item.input_case_id)}><td class="mono">{item.input_case_id}</td><td class="score-cell">{item.score.toLocaleString()}</td><td class="mono muted-text">{formatDuration(item.execution_time_ns)}</td>{#if hasWorkerNames}<td class="mono muted-text">{item.worker_name || 'local'}</td>{/if}<td><span class="case-status {item.status}">{item.status === 'succeeded' ? 'OK' : statusLabel(item.status)}</span></td></tr>{/each}</tbody></table></div></div>
     <div class="visualizer-anchor" bind:this={visualizerAnchor}><VisualizerPanel {selectedRun} {caseResults} bind:selectedCaseID /></div>

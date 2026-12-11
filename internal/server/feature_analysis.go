@@ -14,14 +14,6 @@ import (
 
 const maxFeatureAnalysisIssues = 50
 
-func (s *Server) buildFeatureData(ctx context.Context, cases []domain.CaseResult) (featureDataResponse, error) {
-	cfg, err := config.Load(s.ConfigPath)
-	if err != nil {
-		return featureDataResponse{}, err
-	}
-	return s.buildFeatureDataForInputFormat(ctx, cases, cfg.File.InputFormat), nil
-}
-
 func (s *Server) buildFeatureDataForInputFormat(ctx context.Context, cases []domain.CaseResult, inputFormat config.InputFormatConfig) featureDataResponse {
 	variables := inputFormat.Variables
 	features := inputFormat.Features

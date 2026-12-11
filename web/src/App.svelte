@@ -261,7 +261,12 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(config)
     })
+    const scoringChanged = configData?.score.include_invalid_cases !== saved.score.include_invalid_cases
     configData = saved
+    if (scoringChanged) {
+      invalidateComparison()
+      await loadRuns(keepComparisonSelection ? [compareA, compareB] : [])
+    }
     await loadSolvers()
     await loadInputDirectories()
     return saved
