@@ -100,6 +100,9 @@
   })[activeTab]
 
   $: enabledWorkerCount = workersState?.workers.filter((w) => w.enabled).length ?? 0
+  $: if (enabledWorkerCount === 0 && executionTarget === 'distributed_remote') {
+    executionTarget = 'local'
+  }
 
   $: analysisFeatures = configData ? [
     ...configData.input_format.variables.map((variable) => ({ ...variable, kind: 'position' as const })),
@@ -275,6 +278,7 @@
   }
 
   async function startRun() {
+    if (loading) return
     loading = true
     runProgress = null
     message = ''
@@ -297,10 +301,11 @@
         })
       })
       message = `Run ${shortId(result.run_id)} を開始`
-      await loadRuns()
       eventSource?.close()
-      eventSource = new EventSource(`/api/runs/${result.run_id}/events`)
-      eventSource.addEventListener('status', async (event) => {
+      const stream = new EventSource(`/api/runs/${result.run_id}/events`)
+      eventSource = stream
+      stream.addEventListener('status', async (event) => {
+        if (eventSource !== stream) return
         const status = JSON.parse((event as MessageEvent).data) as RunStatusEvent
         if (status.progress) runProgress = status.progress
         message = status.error
@@ -311,21 +316,36 @@
         if (selectedRun && selectedRun.id === result.run_id) {
           selectedRun = applyRunStatus(selectedRun, status)
         }
-        await refreshLogs(result.run_id)
-        if (['succeeded', 'partial', 'failed', 'cancelled'].includes(status.status)) {
-          await loadRuns()
-          const current = runs.find((item) => item.id === result.run_id)
-          if (current) await selectRun(current, false)
-          eventSource?.close()
-          eventSource = null
-          loading = false
-          runProgress = null
+        const finished = ['succeeded', 'partial', 'failed', 'cancelled'].includes(status.status)
+        if (finished) stream.close()
+        try {
+          if (finished || (!runs.some(item => item.id === result.run_id) && status.status !== 'queued')) await loadRuns()
+          if (eventSource !== stream) return
+          if (finished) {
+            const current = runs.find(item => item.id === result.run_id)
+            if (current && (!selectedRun || selectedRun.id === current.id || !showingRunDetail)) await selectRun(current, false)
+          } else {
+            await refreshLogs(result.run_id)
+          }
+        } catch (error) {
+          if (eventSource === stream) message = errorMessage(error)
+        } finally {
+          if (finished && eventSource === stream) {
+            eventSource = null
+            loading = false
+            runProgress = null
+          }
         }
       })
-      eventSource.onerror = () => {
-        eventSource?.close()
-        eventSource = null
-        loading = false
+      stream.onerror = () => {
+        if (eventSource !== stream) return
+        if (stream.readyState === EventSource.CLOSED) {
+          eventSource = null
+          loading = false
+          message = '実行状況を取得できません。履歴からRunを確認してください。'
+        } else {
+          message = '実行状況に再接続しています…'
+        }
       }
     } catch (error) {
       message = errorMessage(error)
@@ -379,7 +399,7 @@
 
   void loadRuns().catch((error) => { message = errorMessage(error) })
   void loadConfig().catch((error) => { message = errorMessage(error) })
-  void loadWorkers().catch(() => {})
+  void loadWorkers().catch((error) => { message = errorMessage(error) })
   void loadSolvers().catch((error) => { solverError = errorMessage(error) })
   void loadInputDirectories().catch((error) => { inputDirectoryError = errorMessage(error) })
   void loadInputGenerators()

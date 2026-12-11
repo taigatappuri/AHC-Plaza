@@ -158,6 +158,14 @@ func (s *Server) finishRun(runID string) {
 	s.mu.Lock()
 	delete(s.cancels, runID)
 	s.mu.Unlock()
+	go func(id string) {
+		time.Sleep(30 * time.Second)
+		s.mu.Lock()
+		if _, active := s.cancels[id]; !active {
+			delete(s.progress, id)
+		}
+		s.mu.Unlock()
+	}(runID)
 	s.runWG.Done()
 }
 
