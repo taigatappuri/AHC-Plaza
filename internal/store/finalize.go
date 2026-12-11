@@ -3,8 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
-	"github.com/taigatappuri/AHC-Plaza/internal/domain"
 	"time"
+
+	"github.com/taigatappuri/AHC-Plaza/internal/domain"
 )
 
 func (s *SQLiteStore) AcquireExecution(ctx context.Context) (func(), error) {
@@ -15,7 +16,12 @@ func (s *SQLiteStore) AcquireExecution(ctx context.Context) (func(), error) {
 		return nil, ctx.Err()
 	}
 }
+
 func (s *SQLiteStore) FinalizeRun(ctx context.Context, id string, status domain.RunStatus, finished time.Time, results []domain.CaseResult) error {
+	return s.FinalizeRunWithVersions(ctx, id, status, finished, results, "", "")
+}
+
+func (s *SQLiteStore) FinalizeRunWithVersions(ctx context.Context, id string, status domain.RunStatus, finished time.Time, results []domain.CaseResult, pahcerVersion, compilerVersion string) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		var previous string
 		if err := tx.QueryRowContext(ctx, `SELECT status FROM runs WHERE id=?`, id).Scan(&previous); err != nil {
@@ -29,7 +35,10 @@ func (s *SQLiteStore) FinalizeRun(ctx context.Context, id string, status domain.
 				return e
 			}
 		}
-		_, e := tx.ExecContext(ctx, `UPDATE runs SET status=?,finished_at=? WHERE id=? AND status IN ('queued','running')`, status, formatTime(finished), id)
+		_, e := tx.ExecContext(ctx, `UPDATE runs SET status=?, finished_at=?,
+			pahcer_version=COALESCE(NULLIF(?, ''), pahcer_version),
+			compiler_version=COALESCE(NULLIF(?, ''), compiler_version)
+			WHERE id=? AND status IN ('queued','running')`, status, formatTime(finished), pahcerVersion, compilerVersion, id)
 		return e
 	})
 }

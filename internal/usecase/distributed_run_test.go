@@ -132,6 +132,13 @@ measure_time = true
 		t.Fatalf("OpenSQLite: %v", err)
 	}
 	defer db.Close()
+	run, err := db.GetRun(context.Background(), summary.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.PahcerVersion == "" || run.PahcerVersion == "unknown" || run.CompilerVersion == "" || run.CompilerVersion == "unknown" {
+		t.Fatalf("ワーカーの実行環境が Run に保存されていません: %q, %q", run.PahcerVersion, run.CompilerVersion)
+	}
 	results, err := db.GetCaseResults(context.Background(), summary.RunID)
 	if err != nil {
 		t.Fatalf("GetCaseResults: %v", err)

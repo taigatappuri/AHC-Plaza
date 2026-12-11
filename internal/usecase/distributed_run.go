@@ -210,12 +210,21 @@ func executeDistributedRun(
 	finishedAt := time.Now().UTC()
 	run.FinishedAt = &finishedAt
 
-	_ = os.WriteFile(filepath.Join(runDir, "logs", "stdout.log"), []byte(schedResult.Stdout), 0o644)
-	_ = os.WriteFile(filepath.Join(runDir, "logs", "stderr.log"), []byte(schedResult.Stderr), 0o644)
+	logErr := errors.Join(
+		os.WriteFile(filepath.Join(runDir, "logs", "stdout.log"), []byte(schedResult.Stdout), 0o644),
+		os.WriteFile(filepath.Join(runDir, "logs", "stderr.log"), []byte(schedResult.Stderr), 0o644),
+	)
+	if logErr != nil {
+		schedErr = errors.Join(schedErr, fmt.Errorf("実行ログを保存できません: %w", logErr))
+		schedResult.Error = schedErr.Error()
+		if schedResult.Status == domain.RunSucceeded {
+			schedResult.Status = domain.RunFailed
+		}
+	}
 
 	persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer persistCancel()
-	if err := database.FinalizeRun(persistCtx, runID, schedResult.Status, finishedAt, schedResult.Cases); err != nil {
+	if err := database.FinalizeRunWithVersions(persistCtx, runID, schedResult.Status, finishedAt, schedResult.Cases, schedResult.PahcerVersion, schedResult.CompilerVersion); err != nil {
 		return RunSummary{}, err
 	}
 
