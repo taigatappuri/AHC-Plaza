@@ -45,17 +45,11 @@ func executeDistributedRun(
 		timeScaling = *request.TimeScaling
 	}
 
-	selectedIDs := make(map[string]bool, len(request.WorkerIDs))
-	for _, id := range request.WorkerIDs {
-		if id != "" {
-			if _, _, exists := wCfg.FindNode(id); !exists {
-				return RunSummary{}, fmt.Errorf("指定された計算資源が見つかりません: %s", id)
-			}
-			selectedIDs[id] = true
-		}
+	selectedNodes, err := wCfg.SelectedWorkers(request.WorkerIDs, !request.WorkerIDsFixed)
+	if err != nil {
+		return RunSummary{}, err
 	}
-
-	workers := make([]distributed.Worker, 0, len(wCfg.Workers)+1)
+	workers := make([]distributed.Worker, 0, len(selectedNodes)+1)
 	if includeLocal {
 		localThreads := request.Threads
 		if localThreads <= 0 {
@@ -63,14 +57,7 @@ func executeDistributedRun(
 		}
 		workers = append(workers, distributed.NewLocalWorker(runDir, request.PahcerBinary, caseRunner, localThreads))
 	}
-	for _, node := range wCfg.Workers {
-		if len(selectedIDs) > 0 {
-			if !selectedIDs[node.ID] {
-				continue
-			}
-		} else if !node.Enabled {
-			continue
-		}
+	for _, node := range selectedNodes {
 		sf := node.EffectiveSpeedFactor(wCfg.Settings.LocalBenchmarkScore)
 		workers = append(workers, distributed.NewWorkerClient(node, sf))
 	}

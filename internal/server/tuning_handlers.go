@@ -127,6 +127,7 @@ func (s *Server) handleTuning(w http.ResponseWriter, r *http.Request) {
 			if writeErrorIf(w, 400, decodeJSON(r, &in)) {
 				return
 			}
+			in.WorkersConfigPath = s.WorkersConfig
 			v, e := s.Tuning.Start(r.Context(), in)
 			status := 400
 			if errors.Is(e, tuning.ErrSourceChanged) {
@@ -241,7 +242,7 @@ func (s *Server) handleTuning(w http.ResponseWriter, r *http.Request) {
 		if writeErrorIf(w, 400, decodeJSON(r, &in)) {
 			return
 		}
-		v, e := s.Tuning.Resume(r.Context(), id, in.Additional)
+		v, e := s.Tuning.Resume(r.Context(), id, in.Additional, s.WorkersConfig)
 		if !writeErrorIf(w, 409, e) {
 			writeJSON(w, 202, v)
 		}

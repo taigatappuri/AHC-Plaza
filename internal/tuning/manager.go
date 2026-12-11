@@ -31,20 +31,26 @@ var ErrSourceChanged = errors.New("ソースが変更されています。再検
 const caseExecCompatibilityVersion = 1
 
 type StartRequest struct {
-	Solver       string             `json:"solver"`
-	InputDir     string             `json:"input_dir"`
-	SourceHash   string             `json:"source_hash"`
-	Parameters   []params.Parameter `json:"parameters"`
-	Trials       int                `json:"trials"`
-	Threads      int                `json:"threads"`
-	TimeoutMS    int                `json:"timeout_ms"`
-	Seed         int                `json:"seed"`
-	Distributed  bool               `json:"distributed,omitempty"`
-	IncludeLocal *bool              `json:"include_local,omitempty"`
-	WorkerIDs    []string           `json:"worker_ids,omitempty"`
-	ScheduleMode string             `json:"schedule_mode,omitempty"`
-	TimeScaling  *bool              `json:"time_scaling,omitempty"`
+	WorkersConfigPath string             `json:"-"`
+	Solver            string             `json:"solver"`
+	InputDir          string             `json:"input_dir"`
+	SourceHash        string             `json:"source_hash"`
+	Parameters        []params.Parameter `json:"parameters"`
+	Trials            int                `json:"trials"`
+	Threads           int                `json:"threads"`
+	TimeoutMS         int                `json:"timeout_ms"`
+	Seed              int                `json:"seed"`
+	Distributed       bool               `json:"distributed,omitempty"`
+	IncludeLocal      *bool              `json:"include_local,omitempty"`
+	WorkerIDs         []string           `json:"worker_ids,omitempty"`
+	ScheduleMode      string             `json:"schedule_mode,omitempty"`
+	TimeScaling       *bool              `json:"time_scaling,omitempty"`
 }
+
+func (r StartRequest) usesLocalWorker() bool {
+	return !r.Distributed || r.IncludeLocal == nil || *r.IncludeLocal
+}
+
 type Manifest struct {
 	Python           string              `json:"python"`
 	Optuna           string              `json:"optuna"`
@@ -213,6 +219,9 @@ func (m *Manager) Start(ctx context.Context, r StartRequest) (domain.TuningStudy
 	if !info.Available {
 		return s, fmt.Errorf("Python環境を同梱した配布ビルドが必要です")
 	}
+	if e := r.resolveWorkers(false); e != nil {
+		return s, e
+	}
 	scan, e := m.Scan(r.Solver)
 	if e != nil {
 		return s, e
@@ -224,7 +233,7 @@ func (m *Manager) Start(ctx context.Context, r StartRequest) (domain.TuningStudy
 	if e != nil {
 		return s, e
 	}
-	if r.Threads == 0 {
+	if r.Threads == 0 && r.usesLocalWorker() {
 		r.Threads = min(4, max(1, (runtime.NumCPU()+1)/2))
 	}
 	id, e := usecase.NewRunID()
@@ -251,7 +260,7 @@ func (m *Manager) Start(ctx context.Context, r StartRequest) (domain.TuningStudy
 	if r.TimeoutMS < 1 || r.TimeoutMS > 86400000 {
 		return s, fmt.Errorf("タイムアウトは1〜86400000 msです")
 	}
-	inspection, e := inspectBuild(ctx, p.SettingFile, p.ProjectDir, r.Solver, p.Config.File.Tuning.SourceTarget)
+	inspection, e := inspectBuild(ctx, p.SettingFile, p.ProjectDir, r.Solver, p.Config.File.Tuning.SourceTarget, r.usesLocalWorker())
 	if e != nil {
 		return s, e
 	}
@@ -305,7 +314,7 @@ func (m *Manager) Load(ctx context.Context, id string) (domain.TuningStudy, Mani
 	e = json.Unmarshal(b, &v)
 	return s, v, e
 }
-func (m *Manager) Resume(ctx context.Context, id string, additional int) (domain.TuningStudy, error) {
+func (m *Manager) Resume(ctx context.Context, id string, additional int, workersConfigPath string) (domain.TuningStudy, error) {
 	m.operationMu.Lock()
 	defer m.operationMu.Unlock()
 	m.mu.Lock()
@@ -321,6 +330,10 @@ func (m *Manager) Resume(ctx context.Context, id string, additional int) (domain
 	}
 	if additional < 0 || s.Trials+additional > 10000 {
 		return s, fmt.Errorf("追加試行数が不正です")
+	}
+	v.Request.WorkersConfigPath = workersConfigPath
+	if e := v.Request.resolveWorkers(true); e != nil {
+		return s, e
 	}
 	if e = m.verify(ctx, s, v); e != nil {
 		return s, e
@@ -354,7 +367,7 @@ func (m *Manager) verify(ctx context.Context, s domain.TuningStudy, v Manifest) 
 	if !sameJSON(files, v.Files) {
 		return fmt.Errorf("固定した入力・tools・ソースが変更されています")
 	}
-	inspection, e := inspectBuild(ctx, v.Prepared.SettingFile, v.Prepared.ProjectDir, v.Request.Solver, v.Prepared.SourceTarget)
+	inspection, e := inspectBuild(ctx, v.Prepared.SettingFile, v.Prepared.ProjectDir, v.Request.Solver, v.Prepared.SourceTarget, v.Request.usesLocalWorker())
 	if e != nil {
 		return e
 	}
@@ -371,6 +384,10 @@ func verifyCaseExecCompatibility(v Manifest) error {
 func verifyBuildCompatibility(v Manifest, current BuildInspection) error {
 	if current.SourceTarget != v.Prepared.SourceTarget {
 		return fmt.Errorf("source_targetが変更されています。保存時の設定を復元してください")
+	}
+	// 旧版のリモート専用Studyが記録した親機のツールは、実行には使用していない。
+	if !v.Request.usesLocalWorker() {
+		return nil
 	}
 	savedTools := v.Tools
 	if v.Version == 2 {
@@ -728,6 +745,7 @@ func (m *Manager) evaluate(ctx context.Context, s domain.TuningStudy, v Manifest
 	summary, e := usecase.ExecuteRunWithStore(ctx, usecase.RunRequest{
 		RunID:               runID,
 		ConfigPath:          m.ConfigPath,
+		WorkersConfigPath:   v.Request.WorkersConfigPath,
 		Solver:              relative,
 		Prepared:            &v.Prepared,
 		Threads:             v.Request.Threads,
@@ -737,6 +755,7 @@ func (m *Manager) evaluate(ctx context.Context, s domain.TuningStudy, v Manifest
 		Distributed:         v.Request.Distributed,
 		IncludeLocal:        v.Request.IncludeLocal,
 		WorkerIDs:           v.Request.WorkerIDs,
+		WorkerIDsFixed:      true,
 		ScheduleMode:        v.Request.ScheduleMode,
 		TimeScaling:         v.Request.TimeScaling,
 	}, m.Store)

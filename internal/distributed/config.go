@@ -506,6 +506,30 @@ func (c WorkersConfig) FindNode(id string) (WorkerNode, int, bool) {
 	return WorkerNode{}, -1, false
 }
 
+// SelectedWorkers は指定したIDのノードを登録順で返す。useDefaultsのとき、IDの省略は有効な全ノードを指す。
+func (c WorkersConfig) SelectedWorkers(ids []string, useDefaults bool) ([]WorkerNode, error) {
+	selected := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			selected[id] = true
+		}
+	}
+	explicit := len(selected) > 0
+	var workers []WorkerNode
+	for _, node := range c.Workers {
+		if (explicit && selected[node.ID]) || (!explicit && useDefaults && node.Enabled) {
+			workers = append(workers, node)
+			delete(selected, node.ID)
+		}
+	}
+	for _, id := range ids {
+		if selected[id] {
+			return nil, fmt.Errorf("指定された計算資源が見つかりません: %s", id)
+		}
+	}
+	return workers, nil
+}
+
 // RecalculateSpeedFactors はローカル基準スコアから各ワーカーの speed_factor を更新します。
 func (c *WorkersConfig) RecalculateSpeedFactors() {
 	for i := range c.Workers {

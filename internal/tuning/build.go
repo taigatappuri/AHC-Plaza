@@ -24,7 +24,7 @@ type BuildInspection struct {
 	Tools        map[string]string `json:"tools"`
 }
 
-func inspectBuild(ctx context.Context, setting, projectRoot, selectedSolver, explicitTarget string) (BuildInspection, error) {
+func inspectBuild(ctx context.Context, setting, projectRoot, selectedSolver, explicitTarget string, localTools bool) (BuildInspection, error) {
 	var raw struct {
 		Test struct {
 			Compile []buildStep `toml:"compile_steps"`
@@ -73,6 +73,13 @@ func inspectBuild(ctx context.Context, setting, projectRoot, selectedSolver, exp
 			if err != nil {
 				return BuildInspection{}, fmt.Errorf("%s[%d].current_dir: %w", group.kind, i, err)
 			}
+			if !localTools {
+				// リモート専用の実行ではコマンドをワーカー上で解決する。
+				if !filepath.IsAbs(step.Program) && !filepath.IsLocal(filepath.Join(cwd, filepath.FromSlash(step.Program))) {
+					return BuildInspection{}, fmt.Errorf("%s[%d].program %q: workspace外を参照しています", group.kind, i, step.Program)
+				}
+				continue
+			}
 			resolved, exists, err := resolveProgram(projectRoot, cwd, step.Program)
 			if err != nil {
 				return BuildInspection{}, fmt.Errorf("%s[%d].program %q: %w", group.kind, i, step.Program, err)
@@ -89,14 +96,16 @@ func inspectBuild(ctx context.Context, setting, projectRoot, selectedSolver, exp
 		}
 	}
 	// pahcer本体も再開時に同一性を確認します。
-	if path, err := exec.LookPath("pahcer"); err == nil {
+	if localTools {
+		path, err := exec.LookPath("pahcer")
+		if err != nil {
+			return BuildInspection{}, err
+		}
 		b, e := os.ReadFile(path)
 		if e != nil {
 			return BuildInspection{}, e
 		}
 		tools["runner:pahcer"] = path + "\n" + params.Hash(b)
-	} else {
-		return BuildInspection{}, err
 	}
 	target, err := inferSourceTarget(projectRoot, selectedSolver, explicitTarget, compile)
 	if err != nil {
