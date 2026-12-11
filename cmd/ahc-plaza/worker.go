@@ -1,0 +1,357 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/taigatappuri/AHC-Plaza/internal/distributed"
+)
+
+func executeWorker(args []string) error {
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+		fmt.Println(`Usage:
+  ahc-plaza worker serve [--listen 0.0.0.0:9090] [--token <TOKEN>] [--data-dir <DIR>] [--threads 0] [--max-cache-mb 5120]
+  ahc-plaza worker clean [--data-dir <DIR>]`)
+		return nil
+	}
+	switch args[0] {
+	case "serve":
+		return executeWorkerServe(args[1:])
+	case "clean":
+		return executeWorkerClean(args[1:])
+	default:
+		return &commandError{Code: 2, Err: fmt.Errorf("unknown worker subcommand: %s", args[0])}
+	}
+}
+
+func defaultWorkerDataDir() string {
+	if env := strings.TrimSpace(os.Getenv("AHC_PLAZA_WORKER_DATA_DIR")); env != "" {
+		return env
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return filepath.Join(os.TempDir(), "ahc-plaza-worker")
+	}
+	return filepath.Join(home, ".cache", "ahc-plaza-worker")
+}
+
+func executeWorkerServe(args []string) error {
+	defaultListen := strings.TrimSpace(os.Getenv("AHC_PLAZA_WORKER_LISTEN"))
+	if defaultListen == "" {
+		defaultListen = fmt.Sprintf("0.0.0.0:%d", distributed.DefaultWorkerPort)
+	}
+	defaultToken := strings.TrimSpace(os.Getenv("AHC_PLAZA_WORKER_TOKEN"))
+	defaultThreads := 0
+	if envThr := strings.TrimSpace(os.Getenv("AHC_PLAZA_WORKER_THREADS")); envThr != "" {
+		if parsed, err := strconv.Atoi(envThr); err == nil && parsed >= 0 {
+			defaultThreads = parsed
+		}
+	}
+
+	flags := flag.NewFlagSet("worker serve", flag.ContinueOnError)
+	listenAddr := flags.String("listen", defaultListen, "listen address")
+	token := flags.String("token", defaultToken, "bearer auth token (auto-generated if empty)")
+	dataDir := flags.String("data-dir", defaultWorkerDataDir(), "worker data/cache directory")
+	threads := flags.Int("threads", defaultThreads, "default worker threads (0 = CPU count)")
+	maxCacheMB := flags.Int64("max-cache-mb", 5120, "maximum cache size in MiB")
+	pahcerBinary := flags.String("pahcer", "pahcer", "pahcer executable")
+	if err := flags.Parse(args); err != nil {
+		return &commandError{Code: 2, Err: err}
+	}
+
+	ws, err := distributed.NewWorkerServer(distributed.WorkerServerOptions{
+		DataDir:        *dataDir,
+		Token:          *token,
+		DefaultThreads: *threads,
+		MaxCacheBytes:  *maxCacheMB << 20,
+		PahcerBinary:   *pahcerBinary,
+		Version:        version,
+	})
+	if err != nil {
+		return err
+	}
+	defer ws.Close()
+
+	listener, err := net.Listen("tcp", *listenAddr)
+	if err != nil {
+		return fmt.Errorf("ワーカーサーバーを起動できません: %w", err)
+	}
+	defer listener.Close()
+
+	_, portStr, _ := net.SplitHostPort(listener.Addr().String())
+	portNum, _ := strconv.Atoi(portStr)
+	hostname, _ := os.Hostname()
+	fmt.Printf("AHC Plaza Worker listening on %s (threads=%d, data=%s)\n", listener.Addr().String(), ws.DefaultThreads, *dataDir)
+	if *token == "" {
+		fmt.Printf("Auth token persisted to: %s\n", ws.TokenFilePath)
+	}
+	endpoints := distributed.DetectEndpointAddresses(portNum)
+	if len(endpoints) > 0 {
+		fmt.Println("\nQuick connect (copy & paste into AHC Plaza GUI or CLI):")
+		for _, ep := range endpoints {
+			fmt.Printf("  [%s] %s\n", ep.Label, distributed.BuildConnectURI(ep.URL, ws.Token, hostname))
+		}
+		fmt.Println()
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	srv := &http.Server{Handler: ws.Handler()}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Serve(listener)
+	}()
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		return nil
+	}
+}
+
+func executeWorkerClean(args []string) error {
+	flags := flag.NewFlagSet("worker clean", flag.ContinueOnError)
+	dataDir := flags.String("data-dir", defaultWorkerDataDir(), "worker data/cache directory")
+	if err := flags.Parse(args); err != nil {
+		return &commandError{Code: 2, Err: err}
+	}
+	cache, err := distributed.NewWorkerCache(*dataDir, 0)
+	if err != nil {
+		return err
+	}
+	if err := cache.CleanAll(); err != nil {
+		return err
+	}
+	fmt.Printf("Cleaned worker cache: %s\n", *dataDir)
+	return nil
+}
+
+func executeWorkers(args []string) error {
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+		fmt.Println(`Usage:
+  ahc-plaza workers list
+  ahc-plaza workers add <ahc-worker://...> | [--name <NAME> --url <URL> --token <TOKEN> --threads 0]
+  ahc-plaza workers test [worker-id]
+  ahc-plaza workers benchmark [--local | worker-id]
+  ahc-plaza workers remove <worker-id>`)
+		return nil
+	}
+	switch args[0] {
+	case "list":
+		return executeWorkersList()
+	case "add":
+		return executeWorkersAdd(args[1:])
+	case "test":
+		return executeWorkersTest(args[1:])
+	case "benchmark":
+		return executeWorkersBenchmark(args[1:])
+	case "remove":
+		return executeWorkersRemove(args[1:])
+	default:
+		return &commandError{Code: 2, Err: fmt.Errorf("unknown workers subcommand: %s", args[0])}
+	}
+}
+
+func executeWorkersList() error {
+	cfg, err := distributed.LoadWorkersConfig("")
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Mode: %s | IncludeLocal: %t | TimeScaling: %t | LocalBench: %.1f\n",
+		cfg.Settings.DefaultScheduleMode, cfg.Settings.IncludeLocal, cfg.Settings.TimeScaling, cfg.Settings.LocalBenchmarkScore)
+	if len(cfg.Workers) == 0 {
+		fmt.Println("No remote workers configured.")
+		return nil
+	}
+	for _, w := range cfg.Workers {
+		state := "disabled"
+		if w.Enabled {
+			state = "enabled"
+		}
+		fmt.Printf("- %s (%s) [%s] url=%s threads=%d speed=%.2fx deploy=%s\n",
+			w.Name, w.ID, state, w.URL, w.Threads, w.EffectiveSpeedFactor(cfg.Settings.LocalBenchmarkScore), w.DeployMode)
+	}
+	return nil
+}
+
+func executeWorkersAdd(args []string) error {
+	flags := flag.NewFlagSet("workers add", flag.ContinueOnError)
+	name := flags.String("name", "", "worker display name")
+	endpointURL := flags.String("url", "", "worker HTTP URL")
+	token := flags.String("token", "", "bearer auth token")
+	threads := flags.Int("threads", 0, "worker threads (0=auto)")
+	group := flags.String("group", "", "optional group label")
+	skipTest := flags.Bool("no-test", false, "skip connectivity test")
+	if err := flags.Parse(args); err != nil {
+		return &commandError{Code: 2, Err: err}
+	}
+	var node distributed.WorkerNode
+	var err error
+	if flags.NArg() > 0 && strings.HasPrefix(flags.Arg(0), "ahc-worker://") {
+		node, err = distributed.ParseConnectURI(flags.Arg(0))
+		if err != nil {
+			return &commandError{Code: 2, Err: err}
+		}
+		if *name != "" {
+			node.Name = *name
+		}
+		if *threads > 0 {
+			node.Threads = *threads
+		}
+		if *group != "" {
+			node.Group = *group
+		}
+	} else {
+		if *endpointURL == "" {
+			return &commandError{Code: 2, Err: errors.New("ahc-worker://... または --url を指定してください")}
+		}
+		n := *name
+		if n == "" {
+			n = *endpointURL
+		}
+		node = distributed.WorkerNode{
+			ID:      distributed.GenerateNodeID(n),
+			Name:    n,
+			URL:     *endpointURL,
+			Token:   *token,
+			Threads: *threads,
+			Group:   *group,
+			Enabled: true,
+		}
+	}
+	if !*skipTest {
+		client := distributed.NewWorkerClient(node, 1.0)
+		health, err := client.Health(context.Background())
+		if err != nil {
+			return fmt.Errorf("接続テストに失敗しました: %w", err)
+		}
+		fmt.Printf("Connected: %s (%s/%s, %d cores, pahcer=%t, g++=%t, cargo=%t)\n",
+			node.Name, health.OS, health.Arch, health.NumCPU, health.HasPahcer, health.HasGXX, health.HasCargo)
+	}
+	cfg, err := distributed.LoadWorkersConfig("")
+	if err != nil {
+		return err
+	}
+	cfg.Workers = append(cfg.Workers, node)
+	if _, err := distributed.SaveWorkersConfig("", cfg); err != nil {
+		return err
+	}
+	fmt.Printf("Added worker %s (%s)\n", node.Name, node.ID)
+	return nil
+}
+
+func executeWorkersTest(args []string) error {
+	cfg, err := distributed.LoadWorkersConfig("")
+	if err != nil {
+		return err
+	}
+	targetID := ""
+	if len(args) > 0 {
+		targetID = args[0]
+	}
+	for _, w := range cfg.Workers {
+		if targetID != "" && w.ID != targetID && w.Name != targetID {
+			continue
+		}
+		client := distributed.NewWorkerClient(w, 1.0)
+		health, err := client.Health(context.Background())
+		if err != nil {
+			fmt.Printf("FAIL %s (%s): %v\n", w.Name, w.URL, err)
+			continue
+		}
+		fmt.Printf("OK   %s (%s): %s/%s %d cores (pahcer=%t g++=%t cargo=%t)\n",
+			w.Name, w.URL, health.OS, health.Arch, health.NumCPU, health.HasPahcer, health.HasGXX, health.HasCargo)
+	}
+	return nil
+}
+
+func executeWorkersBenchmark(args []string) error {
+	flags := flag.NewFlagSet("workers benchmark", flag.ContinueOnError)
+	localOnly := flags.Bool("local", false, "benchmark local machine only")
+	if err := flags.Parse(args); err != nil {
+		return &commandError{Code: 2, Err: err}
+	}
+	cfg, err := distributed.LoadWorkersConfig("")
+	if err != nil {
+		return err
+	}
+	targetID := ""
+	if flags.NArg() > 0 {
+		targetID = flags.Arg(0)
+	}
+	if *localOnly || targetID == "" || targetID == "local" {
+		fmt.Println("Running local parallel benchmark...")
+		res, err := distributed.RunParallelBenchmark(context.Background(), cfg.Settings.LocalThreads)
+		if err != nil {
+			return err
+		}
+		cfg.Settings.LocalBenchmarkScore = res.Score
+		cfg.Settings.LocalBenchmarkAt = time.Now().UTC().Format(time.RFC3339)
+		fmt.Printf("Local: score=%.1f threads=%d (%s, %dms)\n", res.Score, res.Threads, res.Method, res.DurationMS)
+	}
+	if !*localOnly && targetID != "local" {
+		for i := range cfg.Workers {
+			w := &cfg.Workers[i]
+			if targetID != "" && w.ID != targetID && w.Name != targetID {
+				continue
+			}
+			if !w.Enabled && targetID == "" {
+				continue
+			}
+			fmt.Printf("Running benchmark on %s (%s)...\n", w.Name, w.URL)
+			client := distributed.NewWorkerClient(*w, 1.0)
+			res, err := client.Benchmark(context.Background(), w.Threads)
+			if err != nil {
+				fmt.Printf("FAIL %s: %v\n", w.Name, err)
+				continue
+			}
+			w.BenchmarkScore = res.Score
+			w.BenchmarkThreads = res.Threads
+			w.BenchmarkAt = time.Now().UTC().Format(time.RFC3339)
+			fmt.Printf("OK   %s: score=%.1f threads=%d (%s, %dms)\n", w.Name, res.Score, res.Threads, res.Method, res.DurationMS)
+		}
+	}
+	cfg.RecalculateSpeedFactors()
+	if _, err := distributed.SaveWorkersConfig("", cfg); err != nil {
+		return err
+	}
+	return nil
+}
+
+func executeWorkersRemove(args []string) error {
+	if len(args) < 1 {
+		return &commandError{Code: 2, Err: errors.New("worker-id を指定してください")}
+	}
+	cfg, err := distributed.LoadWorkersConfig("")
+	if err != nil {
+		return err
+	}
+	_, idx, ok := cfg.FindNode(args[0])
+	if !ok {
+		return fmt.Errorf("ワーカーが見つかりません: %s", args[0])
+	}
+	removed := cfg.Workers[idx]
+	cfg.Workers = append(cfg.Workers[:idx], cfg.Workers[idx+1:]...)
+	if _, err := distributed.SaveWorkersConfig("", cfg); err != nil {
+		return err
+	}
+	fmt.Printf("Removed worker %s (%s) from local config.\n", removed.Name, removed.ID)
+	return nil
+}

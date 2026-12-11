@@ -56,6 +56,10 @@ func execute(args []string) error {
 	}
 
 	switch args[0] {
+	case "worker":
+		return executeWorker(args[1:])
+	case "workers":
+		return executeWorkers(args[1:])
 	case "tune":
 		return executeTune(args[1:])
 	case "case-exec":
@@ -279,6 +283,8 @@ func printUsage() {
   ahc-plaza doctor
   ahc-plaza run [OPTIONS]
   ahc-plaza gui [OPTIONS]
+  ahc-plaza worker [serve|clean] [OPTIONS]
+  ahc-plaza workers [list|add|test|benchmark|remove] [OPTIONS]
   ahc-plaza update
   ahc-plaza uninstall [--install-dir <DIR>]
   ahc-plaza --version`)
