@@ -1,9 +1,7 @@
 package distributed
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"math"
@@ -474,6 +472,12 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 						Threads:   pw.opts.Threads,
 						TimeoutMS: pw.opts.TimeoutMS,
 					})
+					if err == nil && resp.Status == "succeeded" {
+						err = acceptChunkResult(ch, resp, filepath.Join(workspaceDir, "tools"))
+					}
+					if err == nil && resp.Status == "cancelled" && runCtx.Err() == nil {
+						err = errors.New("ワーカー側でチャンクの実行が中断されました")
+					}
 					if err != nil {
 						if runCtx.Err() != nil {
 							progressMu.Lock()
@@ -553,20 +557,9 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 					compiledByWorker[wid] = true
 					queueMu.Unlock()
 
-					// 成果物 (tools/out, tools/err) を親機ワークスペースへ展開
-					if resp.ArtifactsTarGzB64 != "" {
-						rawTar, decErr := base64.StdEncoding.DecodeString(resp.ArtifactsTarGzB64)
-						if decErr == nil && len(rawTar) > 0 {
-							_ = ExtractTarGz(bytes.NewReader(rawTar), filepath.Join(workspaceDir, "tools"), 256<<20)
-						}
-					}
-
 					// ケース結果を集約
 					resultMu.Lock()
 					for _, outcome := range resp.Cases {
-						if outcome.Seed >= uint64(totalCases) {
-							continue
-						}
 						inputCase := opts.Bundle.Inputs[outcome.Seed]
 						caseNumber := fmt.Sprintf("%04d", outcome.Seed)
 						score := outcome.Score

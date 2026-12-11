@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -365,6 +366,51 @@ func extractTarGz(reader io.Reader, destination string, maxBytes int64, expected
 		}
 		if hex.EncodeToString(hasher.Sum(nil)) != expectedHash {
 			return errors.New("受信したディレクトリの内容とハッシュが一致しません")
+		}
+	}
+	return nil
+}
+
+// acceptChunkResult は全ケースとアーカイブを検証してから、そのチャンクの成果物だけを配置します。
+func acceptChunkResult(chunk seedChunk, resp RunChunkResponse, toolsDir string) error {
+	if resp.ChunkID != chunk.ID || len(resp.Cases) != chunk.EndSeed-chunk.StartSeed {
+		return fmt.Errorf("チャンク %s の応答IDまたはケース数が一致しません", chunk.ID)
+	}
+	seen := make(map[uint64]bool, len(resp.Cases))
+	for _, c := range resp.Cases {
+		if c.Seed < uint64(chunk.StartSeed) || c.Seed >= uint64(chunk.EndSeed) || seen[c.Seed] {
+			return fmt.Errorf("チャンク %s の seed %d が範囲外または重複しています", chunk.ID, c.Seed)
+		}
+		if c.Status != "succeeded" && c.Status != "wa" && c.Status != "tle" {
+			return fmt.Errorf("seed %d のステータスが不正です: %q", c.Seed, c.Status)
+		}
+		seen[c.Seed] = true
+	}
+	if resp.ArtifactsTarGzB64 == "" {
+		return nil
+	}
+	allowed := make(map[string]bool, 2*len(seen))
+	for seed := range seen {
+		allowed[fmt.Sprintf("out/%04d.txt", seed)] = true
+		allowed[fmt.Sprintf("err/%04d.txt", seed)] = true
+	}
+	staged, err := os.MkdirTemp(toolsDir, ".chunk-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(staged)
+	archive := base64.NewDecoder(base64.StdEncoding, strings.NewReader(resp.ArtifactsTarGzB64))
+	if err := extractTarGz(archive, staged, 256<<20, "", allowed); err != nil {
+		return fmt.Errorf("チャンク %s の成果物を展開できません: %w", chunk.ID, err)
+	}
+	for name := range allowed {
+		src := filepath.Join(staged, name)
+		if _, err := os.Stat(src); errors.Is(err, os.ErrNotExist) {
+			// pahcer の設定により stdout / stderr を保存しないケースもある。
+			continue
+		}
+		if err := os.Rename(src, filepath.Join(toolsDir, name)); err != nil {
+			return err
 		}
 	}
 	return nil

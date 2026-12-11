@@ -746,9 +746,12 @@ func (s *WorkerServer) handleRunChunk(w http.ResponseWriter, r *http.Request, ru
 		artifactFiles["err/"+num] = filepath.Join(wsDir, "tools", "err", num)
 	}
 	if len(artifactFiles) > 0 {
-		if tarGz, err := ArchiveFiles(artifactFiles); err == nil && len(tarGz) > 0 {
-			resp.ArtifactsTarGzB64 = base64.StdEncoding.EncodeToString(tarGz)
+		tarGz, err := ArchiveFiles(artifactFiles)
+		if err != nil {
+			writeWorkerJSON(w, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("チャンクの成果物を読み取れません: %v", err)})
+			return
 		}
+		resp.ArtifactsTarGzB64 = base64.StdEncoding.EncodeToString(tarGz)
 	}
 	writeWorkerJSON(w, http.StatusOK, resp)
 }
