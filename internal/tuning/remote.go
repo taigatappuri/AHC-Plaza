@@ -4,7 +4,27 @@ import (
 	"fmt"
 
 	"github.com/taigatappuri/AHC-Plaza/internal/distributed"
+	"github.com/taigatappuri/AHC-Plaza/internal/domain"
 )
+
+// 旧Studyでは実行先の省略が許されていたため、基準評価で実際に使用したノードを復元する。
+func (r *StartRequest) restoreLegacyWorkers(results []domain.CaseResult) {
+	seen := make(map[string]bool)
+	for _, result := range results {
+		id := result.WorkerID
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if id != "local" {
+			r.WorkerIDs = append(r.WorkerIDs, id)
+		}
+	}
+	if r.IncludeLocal == nil {
+		local := seen["local"] || len(seen) == 0
+		r.IncludeLocal = &local
+	}
+}
 
 // resolveWorkers は既定値を具体化し、全候補で同じノードと実行方式を使うようにする。
 func (r *StartRequest) resolveWorkers(resuming bool) error {
@@ -15,7 +35,7 @@ func (r *StartRequest) resolveWorkers(resuming bool) error {
 	if err != nil {
 		return err
 	}
-	nodes, err := cfg.SelectedWorkers(r.WorkerIDs, true)
+	nodes, err := cfg.SelectedWorkers(r.WorkerIDs, !resuming)
 	if err != nil {
 		return err
 	}

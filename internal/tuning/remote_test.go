@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/taigatappuri/AHC-Plaza/internal/distributed"
+	"github.com/taigatappuri/AHC-Plaza/internal/domain"
 )
 
 func TestDistributedStudyKeepsResolvedSettingsOnResume(t *testing.T) {
@@ -75,15 +76,20 @@ func TestDistributedStudyRejectsEmptyRemoteSet(t *testing.T) {
 
 func TestLegacyLocalOnlyDistributedStudyCanResume(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "workers.toml")
+	cfg := distributed.DefaultWorkersConfig()
+	cfg.Settings.IncludeLocal = false
+	cfg.Workers = []distributed.WorkerNode{{ID: "late", URL: "http://late", Enabled: true}}
+	if _, err := distributed.SaveWorkersConfig(path, cfg); err != nil {
+		t.Fatal(err)
+	}
 	request := StartRequest{WorkersConfigPath: path, Distributed: true}
+	request.restoreLegacyWorkers([]domain.CaseResult{{WorkerID: "local"}})
 	if err := request.resolveWorkers(true); err != nil {
 		t.Fatal(err)
 	}
 	if !request.Distributed || request.IncludeLocal == nil || !*request.IncludeLocal || len(request.WorkerIDs) != 0 {
 		t.Fatalf("旧Studyのローカル分散設定が変わりました: %+v", request)
 	}
-	cfg := distributed.DefaultWorkersConfig()
-	cfg.Workers = []distributed.WorkerNode{{ID: "late", Enabled: true}}
 	nodes, err := cfg.SelectedWorkers(request.WorkerIDs, false)
 	if err != nil || len(nodes) != 0 {
 		t.Fatalf("再開後に登録されたノードが試行に混入: %+v (%v)", nodes, err)
@@ -92,5 +98,13 @@ func TestLegacyLocalOnlyDistributedStudyCanResume(t *testing.T) {
 	request.IncludeLocal = &includeLocal
 	if err := request.resolveWorkers(true); err == nil {
 		t.Fatal("リモート専用の旧Studyに参加するノードがありません")
+	}
+}
+
+func TestLegacyStudyRecoversWorkersFromBaseline(t *testing.T) {
+	request := StartRequest{Distributed: true}
+	request.restoreLegacyWorkers([]domain.CaseResult{{WorkerID: "old"}, {WorkerID: "old"}})
+	if !slices.Equal(request.WorkerIDs, []string{"old"}) || request.IncludeLocal == nil || *request.IncludeLocal {
+		t.Fatalf("基準評価の実行先を復元できませんでした: %+v", request)
 	}
 }

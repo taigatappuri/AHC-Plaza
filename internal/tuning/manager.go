@@ -332,6 +332,13 @@ func (m *Manager) Resume(ctx context.Context, id string, additional int, workers
 		return s, fmt.Errorf("追加試行数が不正です")
 	}
 	v.Request.WorkersConfigPath = workersConfigPath
+	if v.Request.Distributed && len(v.Request.WorkerIDs) == 0 {
+		results, err := m.Store.GetCaseResults(ctx, s.BaselineRun)
+		if err != nil {
+			return s, err
+		}
+		v.Request.restoreLegacyWorkers(results)
+	}
 	if e := v.Request.resolveWorkers(true); e != nil {
 		return s, e
 	}
