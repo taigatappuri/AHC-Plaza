@@ -1,4 +1,6 @@
 <script lang="ts">
+  import type { RunProgress } from '../lib/types'
+
   export let solver = ''
   export let solvers: string[] = []
   export let solverLoading = false
@@ -15,6 +17,12 @@
   export let comment = ''
   export let loading = false
   export let defaultsAvailable = false
+  export let executionTarget: 'local' | 'distributed_all' | 'distributed_remote' = 'local'
+  export let enabledWorkerCount = 0
+  export let scheduleMode: 'deterministic' | 'dynamic' = 'deterministic'
+  export let timeScaling = false
+  export let runProgress: RunProgress | null = null
+  export let onConfigureWorkers: () => void = () => {}
   export let onResetDefaults: () => void = () => {}
   export let onSubmit: () => void = () => {}
 </script>
@@ -59,8 +67,47 @@
       </div>
     </div>
     <label class="comment-field"><span class="field-label">コメント</span><input bind:value={comment} placeholder="コメント" /></label>
-    <button class="primary-action launch-action" type="submit" disabled={loading || solverLoading || !solver || !inputDir}>{loading ? '実行中…' : '実行'}</button>
+    <button class="primary-action launch-action" type="submit" disabled={loading || solverLoading || !solver || !inputDir || (executionTarget === 'distributed_remote' && enabledWorkerCount === 0)}>{loading ? '実行中…' : '実行'}</button>
   </div>
+
+  <div class="distributed-bar">
+    <label class="distributed-mode-field">
+      <span class="option-label">実行先</span>
+      <select bind:value={executionTarget} disabled={loading} aria-label="実行先">
+        <option value="local">ローカルのみ</option>
+        <option value="distributed_all">分散実行（ローカル＋リモート {enabledWorkerCount}台）</option>
+        <option value="distributed_remote" disabled={enabledWorkerCount === 0}>分散実行（リモートのみ {enabledWorkerCount}台）</option>
+      </select>
+    </label>
+    {#if executionTarget !== 'local'}
+      <span class="distributed-pill">
+        {scheduleMode === 'deterministic' ? '決定的割り当て' : '動的割り当て'}
+      </span>
+      <span class="distributed-pill">
+        時間補正 {timeScaling ? 'ON' : 'OFF'}
+      </span>
+    {/if}
+    <button type="button" class="text-action" onclick={onConfigureWorkers}>計算資源を設定 ({enabledWorkerCount}台有効)</button>
+  </div>
+
+  {#if loading && runProgress}
+    <div class="progress-panel">
+      <div class="progress-header">
+        <strong>分散実行中: {runProgress.completed_cases} / {runProgress.total_cases} ケース</strong>
+        <span class="mono">{runProgress.total_cases > 0 ? Math.round((runProgress.completed_cases / runProgress.total_cases) * 100) : 0}%</span>
+      </div>
+      <div class="progress-track">
+        <div class="progress-fill" style={`width: ${runProgress.total_cases > 0 ? (runProgress.completed_cases / runProgress.total_cases) * 100 : 0}%`}></div>
+      </div>
+      <div class="progress-workers">
+        {#each runProgress.workers as w}
+          <span class="worker-chip {w.status}">
+            {w.name}: {w.completed_cases}{#if w.assigned_cases > 0}/{w.assigned_cases}{/if} ({w.status})
+          </span>
+        {/each}
+      </div>
+    </div>
+  {/if}
 </form>
 
 <style>
@@ -79,6 +126,18 @@
   .comment-field { grid-column: 1 / 4; }
   .launch-action { grid-column: 4; grid-row: 1; min-height: 38px; }
   .command-field-error { color: var(--failure); font-size: 11px; }
+  .distributed-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--rule); }
+  .distributed-mode-field { display: flex; align-items: center; gap: 8px; }
+  .distributed-mode-field select { width: auto; min-width: 240px; min-height: 32px; padding-block: 4px; }
+  .distributed-pill { padding: 3px 8px; background: var(--paper-shade); border: 1px solid var(--rule); border-radius: 3px; color: var(--graphite-soft); font-size: 11px; }
+  .progress-panel { margin-top: 14px; padding: 12px 14px; background: var(--paper); border: 1px solid var(--rule-strong); }
+  .progress-header { display: flex; align-items: center; justify-content: space-between; font-size: 12px; margin-bottom: 8px; }
+  .progress-track { height: 6px; background: var(--paper-shade); overflow: hidden; border-radius: 3px; }
+  .progress-fill { height: 100%; background: var(--selection); transition: width 0.25s ease; }
+  .progress-workers { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .worker-chip { padding: 2px 8px; border-radius: 3px; background: var(--paper-shade); font: 11px var(--mono); color: var(--graphite-soft); }
+  .worker-chip.failed { color: var(--failure); }
+  .worker-chip.done { color: var(--pass); }
 
   @media (max-width: 1150px) {
     .command-form { grid-template-columns: repeat(2, minmax(200px, 1fr)) 132px; }

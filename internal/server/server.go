@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/taigatappuri/AHC-Plaza/internal/distributed"
 	"github.com/taigatappuri/AHC-Plaza/internal/inputfeature"
 	"github.com/taigatappuri/AHC-Plaza/internal/process"
 	"github.com/taigatappuri/AHC-Plaza/internal/store"
@@ -36,6 +37,7 @@ type Server struct {
 	closing       bool
 	cancels       map[string]context.CancelFunc
 	failures      map[string]string
+	progress      map[string]distributed.RunProgress
 	workerJobs    map[string]*workerActionJob
 	WorkersConfig string
 }
@@ -90,6 +92,7 @@ func NewWithVersion(root, configPath, version string) (*Server, error) {
 		featureRunner: featureRunner,
 		cancels:       make(map[string]context.CancelFunc),
 		failures:      make(map[string]string),
+		progress:      make(map[string]distributed.RunProgress),
 		workerJobs:    make(map[string]*workerActionJob),
 	}, nil
 }
@@ -163,6 +166,19 @@ func (s *Server) runFailure(runID string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.failures[runID]
+}
+
+func (s *Server) recordRunProgress(runID string, p distributed.RunProgress) {
+	s.mu.Lock()
+	s.progress[runID] = p
+	s.mu.Unlock()
+}
+
+func (s *Server) runProgress(runID string) (distributed.RunProgress, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.progress[runID]
+	return p, ok
 }
 
 // Handler はAPIと埋め込み済みフロントエンドを同じHTTPサーバーへ登録します。

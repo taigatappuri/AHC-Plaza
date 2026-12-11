@@ -243,6 +243,28 @@ export type WorkerActionJob = {
   node?: WorkerNode | null
 }
 
+export type WorkerProgressSummary = {
+  id: string
+  name: string
+  is_local: boolean
+  threads: number
+  speed_factor: number
+  time_scale: number
+  assigned_cases: number
+  completed_cases: number
+  status: string
+  error?: string
+}
+
+export type RunProgress = {
+  total_cases: number
+  completed_cases: number
+  schedule_mode: string
+  time_scaling: boolean
+  workers: WorkerProgressSummary[]
+  warnings?: string[]
+}
+
 export type TabDefinition = {
   id: Tab
   label: string

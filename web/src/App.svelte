@@ -11,7 +11,7 @@
   import WorkersPanel from './components/WorkersPanel.svelte'
   import { errorMessage, requestJSON, requestText } from './lib/api'
   import { shortId, statusLabel } from './lib/formatters'
-  import type { CaseResult, Comparison, ConfigData, InputGenerateRequest, InputGenerateResult, InputGenerator, InputFeatureDefinition, Run, RunStatistics, Tab, TabDefinition, FeatureCondition, FeatureData, WorkersState } from './lib/types'
+  import type { CaseResult, Comparison, ConfigData, InputGenerateRequest, InputGenerateResult, InputGenerator, InputFeatureDefinition, Run, RunProgress, RunStatistics, Tab, TabDefinition, FeatureCondition, FeatureData, WorkersState } from './lib/types'
 
   type RunDetailResponse = {
     cases: CaseResult[]
@@ -23,6 +23,7 @@
   type RunStatusEvent = Partial<Pick<Run, 'run_number' | 'created_at'>> & {
     status: string
     error?: string
+    progress?: RunProgress
   }
 
   const applyRunStatus = (run: Run, status: RunStatusEvent): Run => ({
@@ -73,6 +74,8 @@
   let runQuery = ''
   let showingRunDetail = false
   let workersState: WorkersState | null = null
+  let executionTarget: 'local' | 'distributed_all' | 'distributed_remote' = 'local'
+  let runProgress: RunProgress | null = null
 
   const tabs: TabDefinition[] = [
     { id: 'overview', label: '実行', hint: '実行を開始' },
@@ -93,6 +96,8 @@
     workers: '計算資源',
     settings: '設定'
   })[activeTab]
+
+  $: enabledWorkerCount = workersState?.workers.filter((w) => w.enabled).length ?? 0
 
   $: analysisFeatures = configData ? [
     ...configData.input_format.variables.map((variable) => ({ ...variable, kind: 'position' as const })),
@@ -269,12 +274,25 @@
 
   async function startRun() {
     loading = true
+    runProgress = null
     message = ''
+    const distributed = executionTarget !== 'local'
+    const includeLocal = executionTarget === 'distributed_all'
     try {
       const result = await requestJSON<{ run_id: string; status: string }>('/api/runs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ solver, input_dir: inputDir, threads, timeout_ms: timeoutMilliseconds, comment })
+        body: JSON.stringify({
+          solver,
+          input_dir: inputDir,
+          threads,
+          timeout_ms: timeoutMilliseconds,
+          comment,
+          distributed,
+          include_local: distributed ? includeLocal : undefined,
+          schedule_mode: distributed ? workersState?.settings.default_schedule_mode : undefined,
+          time_scaling: distributed ? workersState?.settings.time_scaling : undefined
+        })
       })
       message = `Run ${shortId(result.run_id)} を開始`
       await loadRuns()
@@ -282,6 +300,7 @@
       eventSource = new EventSource(`/api/runs/${result.run_id}/events`)
       eventSource.addEventListener('status', async (event) => {
         const status = JSON.parse((event as MessageEvent).data) as RunStatusEvent
+        if (status.progress) runProgress = status.progress
         message = status.error
           ? `Run ${shortId(result.run_id)}: ${status.error}`
           : `Run ${shortId(result.run_id)}: ${statusLabel(status.status)}`
@@ -298,6 +317,7 @@
           eventSource?.close()
           eventSource = null
           loading = false
+          runProgress = null
         }
       })
       eventSource.onerror = () => {
@@ -383,7 +403,7 @@
       {#if message}<div class="notice">{message}</div>{/if}
 
       {#if activeTab === 'overview'}
-        <RunCommand bind:solver {solvers} {solverLoading} {solverError} onRefreshSolvers={loadSolvers} {inputDirectories} inputRoot={configData?.execution.default_input_dir ?? 'ahc-plaza/inputs'} {inputDirectoryLoading} {inputDirectoryError} onRefreshInputDirectories={loadInputDirectories} bind:inputDir bind:threads bind:timeoutMilliseconds bind:comment {loading} defaultsAvailable={configData !== null} onResetDefaults={resetRunDefaults} onSubmit={startRun} />
+        <RunCommand bind:solver {solvers} {solverLoading} {solverError} onRefreshSolvers={loadSolvers} {inputDirectories} inputRoot={configData?.execution.default_input_dir ?? 'ahc-plaza/inputs'} {inputDirectoryLoading} {inputDirectoryError} onRefreshInputDirectories={loadInputDirectories} bind:inputDir bind:threads bind:timeoutMilliseconds bind:comment bind:executionTarget {enabledWorkerCount} scheduleMode={workersState?.settings.default_schedule_mode ?? 'deterministic'} timeScaling={workersState?.settings.time_scaling ?? false} {runProgress} {loading} defaultsAvailable={configData !== null} onConfigureWorkers={() => activeTab = 'workers'} onResetDefaults={resetRunDefaults} onSubmit={startRun} />
         <section class="recent-runs">
           <header class="section-heading"><h2>直近の実行履歴</h2><button class="context-action" type="button" onclick={refreshRuns} disabled={runsRefreshing}>{runsRefreshing ? '更新中…' : '更新'}</button></header>
           <RunTable runs={runs.slice(0, 5)} selectedRunId={selectedRun?.id ?? ''} compact onSelect={openRunDetail} />

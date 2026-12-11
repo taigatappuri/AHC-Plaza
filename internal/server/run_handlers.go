@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/taigatappuri/AHC-Plaza/internal/config"
+	"github.com/taigatappuri/AHC-Plaza/internal/distributed"
 	"github.com/taigatappuri/AHC-Plaza/internal/domain"
 	"github.com/taigatappuri/AHC-Plaza/internal/statistics"
 	"github.com/taigatappuri/AHC-Plaza/internal/usecase"
@@ -178,7 +179,10 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	input.RunID, input.ConfigPath = runID, s.ConfigPath
+	input.RunID, input.ConfigPath, input.WorkersConfigPath = runID, s.ConfigPath, s.WorkersConfig
+	input.OnProgress = func(p distributed.RunProgress) {
+		s.recordRunProgress(runID, p)
+	}
 	if !s.registerRun(runID, cancel) {
 		cancel()
 		writeError(w, http.StatusServiceUnavailable, errors.New("サーバーを終了中です"))
@@ -430,6 +434,9 @@ func (s *Server) streamEvents(w http.ResponseWriter, r *http.Request, runID stri
 			}
 			if failure := s.runFailure(runID); failure != "" {
 				event["error"] = failure
+			}
+			if progress, ok := s.runProgress(runID); ok {
+				event["progress"] = progress
 			}
 			writeSSE(w, event)
 			flusher.Flush()
