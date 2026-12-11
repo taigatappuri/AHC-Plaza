@@ -701,7 +701,7 @@
                   <label>URL<input bind:value={editDraft.url} /></label>
                   <label>トークン<input type="password" bind:value={editDraft.token} placeholder="変更時のみ" /></label>
                   <label>スレッド<input type="number" min="0" bind:value={editDraft.threads} placeholder="0 = 自動" /></label>
-                  <label>速度比<input type="number" min="0" step="0.01" bind:value={editDraft.speed_factor} placeholder="0 = 自動" /></label>
+                  <label>速度比<input type="number" min="0" step="any" bind:value={editDraft.speed_factor} placeholder="0 = 自動" /></label>
                   <label>グループ<input bind:value={editDraft.group} /></label>
                 </div>
                 <div class="edit-footer">
