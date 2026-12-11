@@ -149,11 +149,11 @@ func (s *SQLiteStore) SaveCaseResults(ctx context.Context, results []domain.Case
 			_, err := tx.ExecContext(ctx, `
 	INSERT OR REPLACE INTO cases (
   run_id, input_case_id, seed, input_path, score, execution_time_ns, status,
-  stdout_path, stderr_path, output_path, error_message
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  stdout_path, stderr_path, output_path, error_message, worker_name
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `, result.RunID, result.InputCaseID, result.Seed, result.InputPath, result.Score,
 				result.ExecutionTime.Nanoseconds(), result.Status, result.StdoutPath,
-				result.StderrPath, result.OutputPath, result.ErrorMessage)
+				result.StderrPath, result.OutputPath, result.ErrorMessage, result.WorkerName)
 			if err != nil {
 				return err
 			}
@@ -244,7 +244,7 @@ FROM (
 func (s *SQLiteStore) GetCaseResults(ctx context.Context, runID string) ([]domain.CaseResult, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT run_id, input_case_id, input_path, score, execution_time_ns, status,
-       seed, stdout_path, stderr_path, output_path, error_message
+       seed, stdout_path, stderr_path, output_path, error_message, worker_name
 FROM cases WHERE run_id = ? ORDER BY input_case_id
 `, runID)
 	if err != nil {
@@ -257,7 +257,7 @@ FROM cases WHERE run_id = ? ORDER BY input_case_id
 		var executionTime int64
 		if err := rows.Scan(&item.RunID, &item.InputCaseID, &item.InputPath, &item.Score,
 			&executionTime, &item.Status, &item.Seed, &item.StdoutPath, &item.StderrPath,
-			&item.OutputPath, &item.ErrorMessage); err != nil {
+			&item.OutputPath, &item.ErrorMessage, &item.WorkerName); err != nil {
 			return nil, fmt.Errorf("could not read Case result: %w", err)
 		}
 		item.ExecutionTime = time.Duration(executionTime)

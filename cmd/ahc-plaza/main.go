@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -241,6 +242,11 @@ func executeRun(args []string) error {
 	pahcerBinary := flags.String("pahcer", "", "pahcer executable")
 	settingFile := flags.String("setting-file", "", "pahcer configuration file")
 	jsonOutput := flags.Bool("json", false, "output in JSON format")
+	distributedRun := flags.Bool("distributed", false, "distribute test cases across configured workers")
+	noLocal := flags.Bool("no-local", false, "exclude local machine during distributed run")
+	workersFlag := flags.String("workers", "", "comma-separated worker IDs to use")
+	scheduleMode := flags.String("schedule-mode", "", "deterministic or dynamic")
+	timeScaling := flags.Bool("time-scaling", false, "enable speed-factor based time scaling")
 	if err := flags.Parse(args); err != nil {
 		return &commandError{Code: 2, Err: err}
 	}
@@ -248,7 +254,7 @@ func executeRun(args []string) error {
 		return &commandError{Code: 2, Err: fmt.Errorf("--solver is required")}
 	}
 
-	summary, err := usecase.ExecuteRun(context.Background(), usecase.RunRequest{
+	req := usecase.RunRequest{
 		ConfigPath:          *configPath,
 		Solver:              *solver,
 		InputDir:            *inputDir,
@@ -257,7 +263,25 @@ func executeRun(args []string) error {
 		Comment:             *comment,
 		PahcerBinary:        *pahcerBinary,
 		SettingFile:         *settingFile,
-	})
+		Distributed:         *distributedRun,
+		ScheduleMode:        *scheduleMode,
+	}
+	if *noLocal {
+		v := false
+		req.IncludeLocal = &v
+	}
+	if *workersFlag != "" {
+		for _, part := range strings.Split(*workersFlag, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				req.WorkerIDs = append(req.WorkerIDs, trimmed)
+			}
+		}
+	}
+	if *timeScaling {
+		v := true
+		req.TimeScaling = &v
+	}
+	summary, err := usecase.ExecuteRun(context.Background(), req)
 	if *jsonOutput {
 		if encodeErr := json.NewEncoder(os.Stdout).Encode(summary); encodeErr != nil {
 			return &commandError{Code: 4, Err: encodeErr}

@@ -132,6 +132,11 @@ func executeRun(ctx context.Context, request RunRequest, database *store.SQLiteS
 		projectDir = request.Prepared.ProjectDir
 		sourceTarget = request.Prepared.SourceTarget
 	}
+
+	if request.Distributed {
+		return executeDistributedRun(ctx, request, cfg, database, runID, runDir, solverPath, inputDir, toolsDir, settingFile, projectDir, sourceTarget, caseRunner, source, inputCases)
+	}
+
 	workspace, err := pahcer.PrepareWorkspace(runDir, source.SnapshotPath, toolsDir, settingFile, inputCases, pahcer.WorkspaceOptions{
 		Threads: request.Threads, CaseTimeoutMilliseconds: request.TimeoutMilliseconds, CaseRunner: caseRunner,
 		ProjectDir: projectDir, SourceTarget: sourceTarget,
