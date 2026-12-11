@@ -25,6 +25,9 @@ const (
 
 	DeployModeDocker = "docker"
 	DeployModeNative = "native"
+
+	SpeedFactorAuto   = "auto"
+	SpeedFactorManual = "manual"
 )
 
 // WorkersConfig はユーザー単位で保存される分散実行・計算資源の設定です。
@@ -53,6 +56,7 @@ type WorkerNode struct {
 	Enabled          bool    `toml:"enabled" json:"enabled"`
 	Group            string  `toml:"group" json:"group"`
 	SpeedFactor      float64 `toml:"speed_factor" json:"speed_factor"`
+	SpeedFactorMode  string  `toml:"speed_factor_mode" json:"speed_factor_mode"`
 	BenchmarkScore   float64 `toml:"benchmark_score" json:"benchmark_score"`
 	BenchmarkThreads int     `toml:"benchmark_threads" json:"benchmark_threads"`
 	BenchmarkAt      string  `toml:"benchmark_at" json:"benchmark_at"`
@@ -197,6 +201,9 @@ func (c *WorkersConfig) RegisterWorker(node WorkerNode) WorkerNode {
 				node.BenchmarkScore = previous.BenchmarkScore
 				node.BenchmarkThreads = previous.BenchmarkThreads
 				node.BenchmarkAt = previous.BenchmarkAt
+			}
+			if node.Threads == previous.Threads && previous.SpeedFactorMode == SpeedFactorManual {
+				node.SpeedFactorMode = SpeedFactorManual
 				node.SpeedFactor = previous.SpeedFactor
 			}
 			c.Workers[i] = node
@@ -214,7 +221,8 @@ func (c *WorkersConfig) SetLocalThreads(threads int) {
 	}
 	for i := range c.Workers {
 		w := &c.Workers[i]
-		if c.Settings.LocalBenchmarkScore > 0 && w.BenchmarkScore > 0 && w.SpeedFactor == w.BenchmarkScore/c.Settings.LocalBenchmarkScore {
+		w.refreshSpeedFactor(c.Settings.LocalBenchmarkScore)
+		if w.SpeedFactorMode == SpeedFactorAuto {
 			w.SpeedFactor = 0
 		}
 	}
@@ -228,6 +236,7 @@ func (w *WorkerNode) ClearCalibration() {
 	w.BenchmarkThreads = 0
 	w.BenchmarkAt = ""
 	w.SpeedFactor = 0
+	w.SpeedFactorMode = SpeedFactorAuto
 }
 
 func (c *WorkersConfig) AddWorker(node WorkerNode) error {
@@ -275,6 +284,7 @@ func normalizeConfig(cfg *WorkersConfig) {
 		if w.Threads > 0 && w.BenchmarkThreads > 0 && w.Threads != w.BenchmarkThreads {
 			w.ClearCalibration()
 		}
+		w.refreshSpeedFactor(cfg.Settings.LocalBenchmarkScore)
 		w.ID = strings.TrimSpace(w.ID)
 		w.Name = strings.TrimSpace(w.Name)
 		w.URL = strings.TrimRight(strings.TrimSpace(w.URL), "/")
@@ -353,6 +363,12 @@ func (c WorkersConfig) Validate() error {
 		}
 		if w.Threads < 0 {
 			return fmt.Errorf("workers[%d].threads は 0 以上にしてください", i)
+		}
+		if w.SpeedFactorMode != "" && w.SpeedFactorMode != SpeedFactorAuto && w.SpeedFactorMode != SpeedFactorManual {
+			return fmt.Errorf("workers[%d].speed_factor_mode は auto または manual にしてください", i)
+		}
+		if w.SpeedFactorMode == SpeedFactorManual && w.SpeedFactor == 0 {
+			return fmt.Errorf("workers[%d].手動の speed_factor は 0 より大きくしてください", i)
 		}
 		if !finiteNonnegative(w.SpeedFactor) || !finiteNonnegative(w.BenchmarkScore) {
 			return fmt.Errorf("workers[%d] の速度係数とベンチマーク値には 0 以上の有限値を指定してください", i)
@@ -492,13 +508,28 @@ func (c WorkersConfig) FindNode(id string) (WorkerNode, int, bool) {
 
 // RecalculateSpeedFactors はローカル基準スコアから各ワーカーの speed_factor を更新します。
 func (c *WorkersConfig) RecalculateSpeedFactors() {
-	if c.Settings.LocalBenchmarkScore <= 0 {
-		return
-	}
 	for i := range c.Workers {
-		if c.Workers[i].BenchmarkScore > 0 {
-			c.Workers[i].SpeedFactor = c.Workers[i].BenchmarkScore / c.Settings.LocalBenchmarkScore
+		c.Workers[i].refreshSpeedFactor(c.Settings.LocalBenchmarkScore)
+	}
+}
+
+func (w *WorkerNode) refreshSpeedFactor(localScore float64) {
+	if !finiteNonnegative(w.SpeedFactor) {
+		return // 設定の検証でエラーにする。
+	}
+	var measured float64
+	if localScore > 0 && w.BenchmarkScore > 0 {
+		measured = w.BenchmarkScore / localScore
+	}
+	if w.SpeedFactorMode == "" {
+		// 旧版は手動値と計測比を同じ欄に保存した。実測比と異なる既存値を引き継ぐ。
+		w.SpeedFactorMode = SpeedFactorAuto
+		if w.SpeedFactor > 0 && w.SpeedFactor != measured {
+			w.SpeedFactorMode = SpeedFactorManual
 		}
+	}
+	if w.SpeedFactorMode == SpeedFactorAuto {
+		w.SpeedFactor = measured
 	}
 }
 

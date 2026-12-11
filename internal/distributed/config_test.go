@@ -77,3 +77,36 @@ func TestLegacyCalibrationWithDifferentThreadsIsDiscarded(t *testing.T) {
 		t.Fatalf("旧設定に残った速度比が有効: %+v", w)
 	}
 }
+
+func TestLegacySpeedFactorModesAndReregistration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workers.toml")
+	data := `[settings]
+local_benchmark_score=100
+[[workers]]
+id='a'
+url='http://a'
+benchmark_score=200
+speed_factor=2
+[[workers]]
+id='b'
+url='http://b'
+benchmark_score=200
+speed_factor=0.5
+`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := UpdateWorkersConfig(path, func(cfg *WorkersConfig) error {
+		cfg.Settings.LocalBenchmarkScore = 50
+		cfg.RegisterWorker(WorkerNode{Name: "changed", URL: "http://b", BenchmarkScore: 500})
+		cfg.RecalculateSpeedFactors()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Workers[0].SpeedFactorMode != SpeedFactorAuto || cfg.Workers[0].SpeedFactor != 4 ||
+		cfg.Workers[1].SpeedFactorMode != SpeedFactorManual || cfg.Workers[1].SpeedFactor != 0.5 {
+		t.Fatalf("旧設定のモードを維持できません: %+v", cfg.Workers)
+	}
+}

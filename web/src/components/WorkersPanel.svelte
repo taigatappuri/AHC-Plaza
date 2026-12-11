@@ -71,6 +71,7 @@
   let healthByID: Record<string, WorkerHealth> = {}
   let busyNodeID = ''
   let editingNodeID = ''
+  let editInitialSpeed = 0
   let editDraft = { name: '', url: '', token: '', threads: 0, speed_factor: 0, group: '' }
   let uninstallRemoveData = false
 
@@ -327,12 +328,10 @@
     error = ''
     message = ''
     try {
-      const res = await requestJSON<{ benchmark: { score: number; threads: number; method: string }; worker: WorkerNode }>(`/api/workers/${encodeURIComponent(node.id)}/benchmark`, { method: 'POST' })
+      const res = await requestJSON<{ benchmark: { score: number; threads: number; method: string } }>(`/api/workers/${encodeURIComponent(node.id)}/benchmark`, { method: 'POST' })
       await onRefresh()
       const localBench = workersState?.settings.local_benchmark_score ?? 0
-      const ratio = res.worker.speed_factor > 0
-        ? res.worker.speed_factor
-        : (res.benchmark.score > 0 && localBench > 0 ? res.benchmark.score / localBench : 0)
+      const ratio = localBench > 0 ? res.benchmark.score / localBench : 0
       message = ratio > 0
         ? `${node.name}: 計測完了（ローカル比 ${ratio.toFixed(1)}倍 / ${res.benchmark.threads}並列）`
         : `${node.name}: 計測完了（${res.benchmark.threads}並列・ローカル計測後に速度比を算出）`
@@ -349,12 +348,13 @@
       return
     }
     editingNodeID = node.id
+    editInitialSpeed = node.speed_factor_mode === 'auto' ? 0 : node.speed_factor
     editDraft = {
       name: node.name,
       url: node.url,
       token: '',
       threads: node.threads,
-      speed_factor: node.speed_factor,
+      speed_factor: editInitialSpeed,
       group: node.group
     }
   }
@@ -383,7 +383,8 @@
         body: JSON.stringify({
           ...editDraft,
           threads: parsedThreads,
-          speed_factor: parsedSpeed
+          speed_factor: parsedSpeed === editInitialSpeed ? undefined : parsedSpeed,
+          speed_factor_mode: parsedSpeed === editInitialSpeed ? undefined : (parsedSpeed > 0 ? 'manual' : 'auto')
         })
       })
       editingNodeID = ''
@@ -448,7 +449,7 @@
 
   function speedTooltip(node: WorkerNode, ratio: number | null, localBench: number): string {
     if (ratio !== null) {
-      const detail = node.benchmark_score > 0 ? `（計測並列数: ${node.benchmark_threads}）` : '（手動設定）'
+      const detail = node.speed_factor_mode === 'manual' ? '（手動設定）' : `（計測並列数: ${node.benchmark_threads}）`
       return `このPC（ローカル）を 1.0倍 とした処理速度比: ${ratio.toFixed(2)}倍 ${detail}`
     }
     if (node.benchmark_score > 0 && localBench === 0) {

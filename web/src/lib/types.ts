@@ -195,6 +195,7 @@ export type WorkerNode = {
   enabled: boolean
   group: string
   speed_factor: number
+  speed_factor_mode: 'auto' | 'manual'
   benchmark_score: number
   benchmark_threads: number
   benchmark_at: string

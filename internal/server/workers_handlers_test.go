@@ -165,3 +165,67 @@ func TestWorkerEditInvalidatesChangedCalibration(t *testing.T) {
 		})
 	}
 }
+
+func TestManualWorkerSpeedSurvivesBenchmarks(t *testing.T) {
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/benchmark" {
+			t.Errorf("想定外のリクエスト: %s", r.URL.Path)
+		}
+		json.NewEncoder(w).Encode(distributed.BenchmarkResponse{Score: 300, Threads: 1})
+	}))
+	defer peer.Close()
+	s := &Server{WorkersConfig: filepath.Join(t.TempDir(), "workers.toml")}
+	cfg := distributed.DefaultWorkersConfig()
+	cfg.Settings.LocalBenchmarkScore = 100
+	cfg.Workers = []distributed.WorkerNode{
+		{ID: "a", Name: "a", URL: "http://old", BenchmarkScore: 200},
+		{ID: "b", Name: "b", URL: peer.URL, Threads: 1},
+	}
+	if _, err := distributed.SaveWorkersConfig(s.WorkersConfig, cfg); err != nil {
+		t.Fatal(err)
+	}
+	setRatio := func(data string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.updateWorker(rec, httptest.NewRequest(http.MethodPut, "/", bytes.NewBufferString(data)), "a")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PUT: %s", rec.Body.String())
+		}
+	}
+	check := func(id, mode string, ratio float64) {
+		t.Helper()
+		cfg, err := distributed.LoadWorkersConfig(s.WorkersConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		node, _, _ := cfg.FindNode(id)
+		if node.SpeedFactorMode != mode || node.EffectiveSpeedFactor(cfg.Settings.LocalBenchmarkScore) != ratio {
+			t.Fatalf("速度比設定が不正: %+v", node)
+		}
+	}
+
+	// 実測比と同じ手動値でも、再計測で上書きしてはならない。
+	setRatio(`{"speed_factor":2}`)
+	rec := httptest.NewRecorder()
+	s.benchmarkWorker(rec, httptest.NewRequest(http.MethodPost, "/", nil), "b")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("別ノードの計測に失敗: %s", rec.Body.String())
+	}
+	check("a", distributed.SpeedFactorManual, 2)
+	check("b", distributed.SpeedFactorAuto, 3)
+	_, err := distributed.UpdateWorkersConfig(s.WorkersConfig, func(current *distributed.WorkersConfig) error {
+		current.Settings.LocalBenchmarkScore = 200
+		current.RecalculateSpeedFactors()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("a", distributed.SpeedFactorManual, 2)
+	check("b", distributed.SpeedFactorAuto, 1.5)
+	setRatio(`{"speed_factor":0}`)
+	check("a", distributed.SpeedFactorAuto, 1)
+	// 接続先変更時も、新フォームで明示した値は古い計測比と同じでも有効。
+	setRatio(`{"url":"http://new","speed_factor":1,"speed_factor_mode":"manual"}`)
+	check("a", distributed.SpeedFactorManual, 1)
+}

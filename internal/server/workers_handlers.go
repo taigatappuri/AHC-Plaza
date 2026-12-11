@@ -433,13 +433,14 @@ func (s *Server) handleWorkerItem(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) updateWorker(w http.ResponseWriter, r *http.Request, workerID string) {
 	var input struct {
-		Name        *string  `json:"name"`
-		URL         *string  `json:"url"`
-		Token       *string  `json:"token"`
-		Threads     *int     `json:"threads"`
-		Enabled     *bool    `json:"enabled"`
-		Group       *string  `json:"group"`
-		SpeedFactor *float64 `json:"speed_factor"`
+		Name            *string  `json:"name"`
+		URL             *string  `json:"url"`
+		Token           *string  `json:"token"`
+		Threads         *int     `json:"threads"`
+		Enabled         *bool    `json:"enabled"`
+		Group           *string  `json:"group"`
+		SpeedFactor     *float64 `json:"speed_factor"`
+		SpeedFactorMode string   `json:"speed_factor_mode"`
 	}
 	if writeErrorIf(w, http.StatusBadRequest, decodeJSON(r, &input)) {
 		return
@@ -473,9 +474,29 @@ func (s *Server) updateWorker(w http.ResponseWriter, r *http.Request, workerID s
 		if targetChanged {
 			n.ClearCalibration()
 		}
-		// 旧フォームは変更していない速度比も送信する。
-		if input.SpeedFactor != nil && (!targetChanged || *input.SpeedFactor != previous.SpeedFactor) {
-			n.SpeedFactor = *input.SpeedFactor
+		factor := input.SpeedFactor
+		switch input.SpeedFactorMode {
+		case "":
+			// 旧フォームは変更していない速度比も送信する。
+			if targetChanged && factor != nil && *factor == previous.SpeedFactor {
+				factor = nil
+			}
+		case distributed.SpeedFactorAuto:
+			var automatic float64
+			factor = &automatic
+		case distributed.SpeedFactorManual:
+			if factor == nil || *factor <= 0 {
+				return errors.New("手動の速度比は 0 より大きくしてください")
+			}
+		default:
+			return errors.New("速度比の設定は auto または manual にしてください")
+		}
+		if factor != nil {
+			n.SpeedFactor = *factor
+			n.SpeedFactorMode = distributed.SpeedFactorManual
+			if n.SpeedFactor == 0 {
+				n.SpeedFactorMode = distributed.SpeedFactorAuto
+			}
 		}
 		return nil
 	})
