@@ -551,26 +551,39 @@ func resolveTransferBinary(ctx context.Context, explicitPath, targetGoArch strin
 		}
 		return self, func() {}, nil
 	}
-	// 異アーキテクチャ時は Go ツールチェインがローカルにあれば軽量ワーカーバイナリをクロスビルド
-	if _, err := exec.LookPath("go"); err == nil {
-		if wd, err := os.Getwd(); err == nil {
-			if _, statErr := os.Stat(filepath.Join(wd, "cmd", "ahc-plaza", "main.go")); statErr == nil {
-				tmpDir, err := os.MkdirTemp("", "ahc-plaza-xbuild-*")
-				if err != nil {
-					return "", func() {}, err
-				}
-				outBin := filepath.Join(tmpDir, "ahc-plaza")
-				logf("リモート向け (%s) にバイナリをクロスビルドしています...", targetGoArch)
-				cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", outBin, "./cmd/ahc-plaza")
-				cmd.Dir = wd
-				cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+targetGoArch)
-				if out, buildErr := cmd.CombinedOutput(); buildErr == nil {
-					return outBin, func() { _ = os.RemoveAll(tmpDir) }, nil
-				} else {
-					_ = os.RemoveAll(tmpDir)
-					return "", func() {}, fmt.Errorf("クロスビルドに失敗しました: %w (%s)", buildErr, strings.TrimSpace(string(out)))
+	// 異アーキテクチャ時: まずソースツリーと go があれば最新ソースから自動クロスビルド
+	if self, err := os.Executable(); err == nil {
+		selfDir := filepath.Dir(self)
+		if _, goErr := exec.LookPath("go"); goErr == nil {
+			searchDirs := []string{selfDir}
+			if wd, wdErr := os.Getwd(); wdErr == nil && wd != selfDir {
+				searchDirs = append([]string{wd}, searchDirs...)
+			}
+			for _, dir := range searchDirs {
+				if _, statErr := os.Stat(filepath.Join(dir, "cmd", "ahc-plaza", "main.go")); statErr == nil {
+					tmpDir, err := os.MkdirTemp("", "ahc-plaza-xbuild-*")
+					if err != nil {
+						return "", func() {}, err
+					}
+					outBin := filepath.Join(tmpDir, "ahc-plaza")
+					logf("リモート向け (linux/%s) にバイナリを自動クロスビルドしています...", targetGoArch)
+					cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", outBin, "./cmd/ahc-plaza")
+					cmd.Dir = dir
+					cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+targetGoArch)
+					if out, buildErr := cmd.CombinedOutput(); buildErr == nil {
+						return outBin, func() { _ = os.RemoveAll(tmpDir) }, nil
+					} else {
+						_ = os.RemoveAll(tmpDir)
+						return "", func() {}, fmt.Errorf("クロスビルドに失敗しました: %w (%s)", buildErr, strings.TrimSpace(string(out)))
+					}
 				}
 			}
+		}
+		// ソースが無い配布環境では同一ディレクトリの事前ビルド済みバイナリを探す
+		candidate := filepath.Join(selfDir, "ahc-plaza-linux-"+targetGoArch)
+		if info, statErr := os.Stat(candidate); statErr == nil && info.Mode().IsRegular() {
+			logf("事前ビルド済みバイナリを使用します: %s", candidate)
+			return candidate, func() {}, nil
 		}
 	}
 	return "", func() {}, fmt.Errorf("ローカル(%s/%s)とリモート(linux/%s)のアーキテクチャが異なります。binary_path で linux/%s 用バイナリを指定してください",
