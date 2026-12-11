@@ -6,7 +6,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/taigatappuri/AHC-Plaza/internal/domain"
 )
@@ -59,5 +61,53 @@ func TestSchedulerRejectsInvalidChunkReplies(t *testing.T) {
 				t.Fatalf("unexpected input file: %v", err)
 			}
 		})
+	}
+}
+
+type waitingWorker struct{ *fakeWorker }
+
+func (w waitingWorker) Prepare(ctx context.Context, _ *RunBundle, _ WorkerRunOptions) (PrepareRunResponse, error) {
+	<-ctx.Done()
+	return PrepareRunResponse{}, ctx.Err()
+}
+
+func TestCancelDuringWorkerPreparation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	res, err := ExecuteDistributed(ctx, ScheduleOptions{
+		RunDir: t.TempDir(), Bundle: &RunBundle{Inputs: make([]domain.InputCase, 1)},
+		Workers:    []Worker{waitingWorker{&fakeWorker{id: "remote"}}},
+		OnProgress: func(RunProgress) { cancel() },
+	})
+	if !errors.Is(err, context.Canceled) || res.Status != domain.RunCancelled || res.Progress.Workers[0].Status != "cancelled" {
+		t.Fatalf("status=%s progress=%+v err=%v", res.Status, res.Progress, err)
+	}
+}
+
+func TestDynamicProgressIsSerialAndAccountsForAssignments(t *testing.T) {
+	var inCallback atomic.Int32
+	last := 0
+	res, err := ExecuteDistributed(context.Background(), ScheduleOptions{
+		RunDir: t.TempDir(), ScheduleMode: ScheduleModeDynamic, Bundle: &RunBundle{Inputs: make([]domain.InputCase, 24)},
+		Workers: []Worker{&fakeWorker{id: "a", threads: 1}, &fakeWorker{id: "b", threads: 1}},
+		OnProgress: func(p RunProgress) {
+			if inCallback.Add(1) != 1 {
+				t.Error("同時に進捗が通知されました")
+			}
+			defer inCallback.Add(-1)
+			time.Sleep(time.Millisecond)
+			if p.CompletedCases < last {
+				t.Errorf("進捗が %d → %d に戻りました", last, p.CompletedCases)
+			}
+			last = p.CompletedCases
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range res.Progress.Workers {
+		if w.AssignedCases != w.CompletedCases {
+			t.Errorf("割り当て件数が一致しません: %+v", w)
+		}
 	}
 }

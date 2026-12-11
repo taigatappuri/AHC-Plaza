@@ -206,10 +206,12 @@ func splitRangeIntoChunks(start, end, chunkSize int, prefix string) []seedChunk 
 // ExecuteDistributed は複数ワーカーにテストケースを分散して実行・集約します。
 func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResult, error) {
 	if len(opts.Workers) == 0 {
-		return ScheduleResult{}, errors.New("実行可能な計算資源がありません")
+		err := errors.New("実行可能な計算資源がありません")
+		return ScheduleResult{Status: domain.RunFailed, Error: err.Error()}, err
 	}
 	if opts.Bundle == nil || len(opts.Bundle.Inputs) == 0 {
-		return ScheduleResult{}, errors.New("入力ケースがありません")
+		err := errors.New("入力ケースがありません")
+		return ScheduleResult{Status: domain.RunFailed, Error: err.Error()}, err
 	}
 	mode := opts.ScheduleMode
 	if mode != ScheduleModeDynamic {
@@ -224,7 +226,7 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 	workspaceDir := filepath.Join(opts.RunDir, "workspace")
 	for _, sub := range []string{"in", "out", "err"} {
 		if err := os.MkdirAll(filepath.Join(workspaceDir, "tools", sub), 0o755); err != nil {
-			return ScheduleResult{}, err
+			return ScheduleResult{Status: domain.RunFailed, Error: err.Error()}, err
 		}
 	}
 
@@ -253,11 +255,16 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 		}
 	}
 
-	emitProgress := func(completed int) RunProgress {
+	var notifyMu sync.Mutex
+	emitProgress := func() RunProgress {
+		notifyMu.Lock()
+		defer notifyMu.Unlock()
 		progressMu.Lock()
 		ws := make([]WorkerProgressSummary, 0, len(workerOrder))
+		completed := 0
 		for _, id := range workerOrder {
 			ws = append(ws, *workerProgress[id])
+			completed += workerProgress[id].CompletedCases
 		}
 		snap := RunProgress{
 			TotalCases:     totalCases,
@@ -273,7 +280,7 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 		}
 		return snap
 	}
-	emitProgress(0)
+	emitProgress()
 
 	// 1. 全ワーカーを並列 Prepare
 	type preparedWorker struct {
@@ -284,7 +291,6 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 	var prepWG sync.WaitGroup
 	var prepMu sync.Mutex
 	prepared := make([]preparedWorker, 0, len(sortedWorkers))
-	var compilerVer, pahcerVer string
 
 	for _, w := range sortedWorkers {
 		prepWG.Add(1)
@@ -292,11 +298,18 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 			defer prepWG.Done()
 			wOpts := BuildWorkerRunOptions(w, opts.BaseTimeoutMS, opts.TimeScaling)
 			resp, err := w.Prepare(runCtx, opts.Bundle, wOpts)
+			if err == nil && !resp.Ready {
+				err = errors.New("ワーカーの準備が完了していません")
+			}
 			if err != nil {
 				progressMu.Lock()
 				workerProgress[w.ID()].Status = "failed"
 				workerProgress[w.ID()].Error = err.Error()
-				warnings = append(warnings, fmt.Sprintf("%s の準備に失敗したため除外しました: %v", w.Name(), err))
+				if ctx.Err() != nil {
+					workerProgress[w.ID()].Status = "cancelled"
+				} else {
+					warnings = append(warnings, fmt.Sprintf("%s の準備に失敗したため除外しました: %v", w.Name(), err))
+				}
 				progressMu.Unlock()
 				return
 			}
@@ -305,12 +318,6 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 			}
 			prepMu.Lock()
 			prepared = append(prepared, preparedWorker{worker: w, opts: wOpts, resp: resp})
-			if compilerVer == "" && resp.CompilerVersion != "" {
-				compilerVer = resp.CompilerVersion
-			}
-			if pahcerVer == "" && resp.PahcerVersion != "" {
-				pahcerVer = resp.PahcerVersion
-			}
 			prepMu.Unlock()
 
 			progressMu.Lock()
@@ -324,23 +331,30 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 	prepWG.Wait()
 
 	if len(prepared) == 0 {
-		snap := emitProgress(0)
+		snap := emitProgress()
+		if err := ctx.Err(); err != nil {
+			return ScheduleResult{Status: domain.RunCancelled, Error: err.Error(), Progress: snap}, err
+		}
+		err := errors.New("準備に成功した計算資源がありません: " + strings.Join(snap.Warnings, "; "))
 		return ScheduleResult{
 			Status:   domain.RunFailed,
-			Error:    "準備に成功した計算資源がありません: " + strings.Join(snap.Warnings, "; "),
+			Error:    err.Error(),
 			Warnings: snap.Warnings,
 			Progress: snap,
-		}, errors.New("準備に成功した計算資源がありません")
+		}, err
 	}
 
 	sort.Slice(prepared, func(i, j int) bool { return prepared[i].worker.ID() < prepared[j].worker.ID() })
-	defer func() {
+	onEachWorker := func(action func(Worker, context.Context)) {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		var wg sync.WaitGroup
 		for _, pw := range prepared {
-			_ = pw.worker.Cleanup(cleanCtx, opts.RunID)
+			wg.Go(func() { action(pw.worker, cleanCtx) })
 		}
-	}()
+		wg.Wait()
+	}
+	defer onEachWorker(func(w Worker, ctx context.Context) { _ = w.Cleanup(ctx, opts.RunID) })
 
 	// 2. チャンク計画
 	activeWorkers := make([]Worker, len(prepared))
@@ -363,13 +377,7 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 			if thr < 1 {
 				thr = 1
 			}
-			chunkSize := thr * 2
-			if chunkSize > 16 {
-				chunkSize = 16
-			}
-			if chunkSize < 1 {
-				chunkSize = 1
-			}
+			chunkSize := min(thr, 8) * 2
 			chunks := splitRangeIntoChunks(r[0], r[1], chunkSize, sanitizeChunkPrefix(pw.worker.ID()))
 			workerQueues[pw.worker.ID()] = chunks
 			progressMu.Lock()
@@ -404,11 +412,17 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 		if len(sharedQueue) > 0 {
 			ch := sharedQueue[0]
 			sharedQueue = sharedQueue[1:]
+			progressMu.Lock()
+			workerProgress[workerID].AssignedCases += ch.EndSeed - ch.StartSeed
+			progressMu.Unlock()
 			return ch, true
 		}
 		if len(fallbackQueue) > 0 {
 			ch := fallbackQueue[0]
 			fallbackQueue = fallbackQueue[1:]
+			progressMu.Lock()
+			workerProgress[workerID].AssignedCases += ch.EndSeed - ch.StartSeed
+			progressMu.Unlock()
 			return ch, true
 		}
 		return seedChunk{}, false
@@ -423,18 +437,18 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 
 	// コンテキストキャンセル時に全ワーカーへキャンセル通知
 	cancelDone := make(chan struct{})
+	cancelSent := make(chan struct{})
 	go func() {
+		defer close(cancelSent)
 		select {
 		case <-runCtx.Done():
-			cCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			for _, pw := range prepared {
-				_ = pw.worker.Cancel(cCtx, opts.RunID)
-			}
 		case <-cancelDone:
 		}
+		if runCtx.Err() != nil {
+			onEachWorker(func(w Worker, ctx context.Context) { _ = w.Cancel(ctx, opts.RunID) })
+		}
 	}()
-	defer close(cancelDone)
+	defer func() { close(cancelDone); <-cancelSent }()
 
 	// フェイルオーバーで他ワーカーが拾えるよう、ワーカー脱落時に残チャンクを fallbackQueue に移し、
 	// 全ワーカー終了後にまだ未処理チャンクが残っていれば生存ワーカーで追加消化するラウンド方式で安全・デッドロックレスに実装。
@@ -504,9 +518,10 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 						progressMu.Lock()
 						workerProgress[wid].Status = "failed"
 						workerProgress[wid].Error = err.Error()
+						workerProgress[wid].AssignedCases = workerProgress[wid].CompletedCases
 						warnings = append(warnings, fmt.Sprintf("%s で障害発生のため未完了ケースを再割り当てします: %v", pw.worker.Name(), err))
 						progressMu.Unlock()
-						emitProgress(lenMapSafe(&resultMu, resultsBySeed))
+						emitProgress()
 						return
 					}
 
@@ -583,13 +598,12 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 							WorkerName:    pw.worker.Name(),
 						}
 					}
-					completed := len(resultsBySeed)
 					resultMu.Unlock()
 
 					progressMu.Lock()
 					workerProgress[wid].CompletedCases += len(resp.Cases)
 					progressMu.Unlock()
-					emitProgress(completed)
+					emitProgress()
 				}
 			}(pw)
 		}
@@ -631,11 +645,15 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 	for _, pw := range prepared {
 		ws := workerProgress[pw.worker.ID()]
 		if ws.Status == "running" {
-			ws.Status = "done"
+			if runCtx.Err() != nil && ws.CompletedCases < ws.AssignedCases {
+				ws.Status = "cancelled"
+			} else {
+				ws.Status = "done"
+			}
 		}
 	}
 	progressMu.Unlock()
-	finalSnap := emitProgress(completedCount)
+	finalSnap := emitProgress()
 
 	var status domain.RunStatus
 	var errText string
@@ -665,20 +683,14 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 	return ScheduleResult{
 		Status:          status,
 		Cases:           ordered,
-		CompilerVersion: compilerVer,
-		PahcerVersion:   pahcerVer,
+		CompilerVersion: prepared[0].resp.CompilerVersion,
+		PahcerVersion:   prepared[0].resp.PahcerVersion,
 		Stdout:          stdoutStr,
 		Stderr:          stderrStr,
 		Error:           errText,
 		Warnings:        finalSnap.Warnings,
 		Progress:        finalSnap,
 	}, retErr
-}
-
-func lenMapSafe(mu *sync.Mutex, m map[uint64]domain.CaseResult) int {
-	mu.Lock()
-	defer mu.Unlock()
-	return len(m)
 }
 
 func sanitizeChunkPrefix(id string) string {
