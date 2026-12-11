@@ -45,6 +45,7 @@
     return {
       value: run.id,
       label: `${runLabel(run.run_number, run.id)} (${score})`,
+      note: run.comment?.trim(),
       description: `${run.solver_path} / ${statusLabel(run.status)}`,
       disabled: !isComparableRun(run)
     }

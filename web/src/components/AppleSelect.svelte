@@ -2,6 +2,7 @@
   export type SelectOption = {
     value: string
     label: string
+    note?: string
     disabled?: boolean
     description?: string
   }
@@ -60,14 +61,17 @@
     const estimatedH = Math.min(280, Math.max(80, options.length * 36 + 16))
     openUpward = spaceBelow < estimatedH && spaceAbove > spaceBelow
     const maxH = Math.max(120, Math.min(300, openUpward ? spaceAbove - 8 : spaceBelow - 8))
-    const width = Math.max(rect.width, compact ? 92 : 160)
+    const minWidth = Math.min(rect.width, viewportW - 16)
+    const width = Math.max(minWidth, compact ? 92 : 160)
     const left = Math.min(Math.max(8, rect.left), Math.max(8, viewportW - width - 8))
+    const maxWidth = Math.min(540, viewportW - left - 8)
+    const sizeStyle = `left:${left}px;min-width:${minWidth}px;max-width:${maxWidth}px;max-height:${maxH}px;`
     if (openUpward) {
       const bottom = viewportH - rect.top + 6
-      menuStyle = `left:${left}px;bottom:${bottom}px;min-width:${rect.width}px;max-width:${Math.min(540, viewportW - 16)}px;max-height:${maxH}px;`
+      menuStyle = `${sizeStyle}bottom:${bottom}px;`
     } else {
       const top = rect.bottom + 6
-      menuStyle = `left:${left}px;top:${top}px;min-width:${rect.width}px;max-width:${Math.min(540, viewportW - 16)}px;max-height:${maxH}px;`
+      menuStyle = `${sizeStyle}top:${top}px;`
     }
   }
 
@@ -207,7 +211,10 @@
     onclick={toggleMenu}
     onkeydown={handleKeydown}
   >
-    <span class="select-value" class:placeholder={isPlaceholder}>{displayLabel}</span>
+    <span class="select-value" class:placeholder={isPlaceholder} title={selectedOption?.note || undefined}>
+      {displayLabel}
+      {#if selectedOption?.note}<span class="selected-note">{selectedOption.note}</span>{/if}
+    </span>
     <span class="select-chevron" aria-hidden="true">
       <svg viewBox="0 0 12 16" fill="none">
         <path d="M3 6.25L6 3.25L9 6.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
@@ -248,6 +255,7 @@
           >
             <span class="option-text">
               <span class="option-label">{opt.label}</span>
+              {#if opt.note}<span class="option-note">{opt.note}</span>{/if}
               {#if opt.description}<small class="option-desc">{opt.description}</small>{/if}
             </span>
             <span class="option-check" aria-hidden="true">
@@ -343,6 +351,10 @@
   .select-value.placeholder {
     color: #8b9297;
   }
+  .selected-note {
+    margin-inline-start: .4em;
+    color: var(--graphite-soft);
+  }
   .select-chevron {
     display: inline-grid;
     place-items: center;
@@ -437,6 +449,14 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .option-note {
+    color: var(--graphite-soft);
+    font-size: .8125rem;
+    font-weight: 400;
+    line-height: 1.4;
+    white-space: pre-line;
+    overflow-wrap: anywhere;
   }
   .option-desc {
     color: var(--pencil);
