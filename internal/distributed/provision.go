@@ -629,6 +629,22 @@ func normalizeArch(arch string) string {
 	}
 }
 
+func (s *sshSession) uploadWorkerBinary(ctx context.Context, explicitPath, targetGoArch, remotePath string, logf func(string, ...any)) error {
+	if explicitPath == "" {
+		if worker, err := workerBundle.Open("workerbin/ahc-plaza-linux-" + targetGoArch); err == nil {
+			defer worker.Close()
+			logf("同梱の linux/%s 用ワーカーを使用します", targetGoArch)
+			return s.upload(ctx, worker, remotePath, "0755")
+		}
+	}
+	binPath, cleanup, err := resolveTransferBinary(ctx, explicitPath, targetGoArch, logf)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	return s.uploadFile(ctx, binPath, remotePath, "0755")
+}
+
 func resolveTransferBinary(ctx context.Context, explicitPath, targetGoArch string, logf func(string, ...any)) (string, func(), error) {
 	if explicitPath != "" {
 		if _, err := os.Stat(explicitPath); err != nil {
@@ -720,11 +736,6 @@ func deployDockerWorker(ctx context.Context, sess *sshSession, probe remoteProbe
 		}
 	} else {
 		image = strings.ToLower(containerName) + ":local"
-		binPath, cleanupBin, err := resolveTransferBinary(ctx, req.BinaryPath, probe.GoArch, logf)
-		if err != nil {
-			return err
-		}
-		defer cleanupBin()
 
 		buildDir := "/tmp/ahc-plaza-worker-build-" + strconv.FormatInt(time.Now().UnixNano(), 10)
 		defer func() {
@@ -736,7 +747,7 @@ func deployDockerWorker(ctx context.Context, sess *sshSession, probe remoteProbe
 		if err := sess.uploadBytes(ctx, []byte(EmbeddedWorkerDockerfile), buildDir+"/Dockerfile", "0644"); err != nil {
 			return err
 		}
-		if err := sess.uploadFile(ctx, binPath, buildDir+"/ahc-plaza", "0755"); err != nil {
+		if err := sess.uploadWorkerBinary(ctx, req.BinaryPath, probe.GoArch, buildDir+"/ahc-plaza", logf); err != nil {
 			return err
 		}
 		logf("リモートで Docker イメージをビルドしています（初回は数分かかります）...")
@@ -765,12 +776,6 @@ func deployDockerWorker(ctx context.Context, sess *sshSession, probe remoteProbe
 }
 
 func deployNativeWorker(ctx context.Context, sess *sshSession, probe remoteProbe, req ProvisionRequest, workerPort int, token string, logf func(string, ...any)) error {
-	binPath, cleanupBin, err := resolveTransferBinary(ctx, req.BinaryPath, probe.GoArch, logf)
-	if err != nil {
-		return err
-	}
-	defer cleanupBin()
-
 	stdout, stderr, homeErr := sess.run(ctx, "printf '%s' \"$HOME\"", nil)
 	home := strings.TrimSpace(stdout)
 	if homeErr != nil || home == "" {
@@ -778,7 +783,7 @@ func deployNativeWorker(ctx context.Context, sess *sshSession, probe remoteProbe
 	}
 	workerBin := home + "/.local/share/ahc-plaza-worker/bin/ahc-plaza"
 	logf("リモートへワーカー専用バイナリを転送しています (%s)...", workerBin)
-	if err := sess.uploadFile(ctx, binPath, workerBin, "0755"); err != nil {
+	if err := sess.uploadWorkerBinary(ctx, req.BinaryPath, probe.GoArch, workerBin, logf); err != nil {
 		return err
 	}
 	return startNativeService(ctx, sess, probe, home, workerPort, req.Threads, token, logf)
