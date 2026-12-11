@@ -15,8 +15,8 @@ export async function requestJSON<T>(input: RequestInfo | URL, init?: RequestIni
   return response.json() as Promise<T>
 }
 
-export async function requestText(input: RequestInfo | URL, allowNotFound = false): Promise<string> {
-  const response = await fetch(input)
+export async function requestText(input: RequestInfo | URL, allowNotFound = false, signal?: AbortSignal): Promise<string> {
+  const response = await fetch(input, { signal })
   if (allowNotFound && response.status === 404) return ''
   if (!response.ok) throw await responseError(response)
   return response.text()
