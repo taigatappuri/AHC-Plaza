@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import { errorMessage, requestJSON } from '../lib/api'
   import { comparisonCasesForResult } from '../lib/comparison-cases'
+  import { comparisonPairHint } from '../lib/comparison-runs'
   import { formatScore, runLabel } from '../lib/formatters'
   import type { CaseResult, Comparison, DraftCondition, InputFeatureDefinition, Run, FeatureCondition, FeatureConditionOperator } from '../lib/types'
   import ComparisonHistogram from './ComparisonHistogram.svelte'
@@ -73,7 +74,8 @@
   $: selectableComparisonCases = comparisonCasesForResult(comparisonCases, comparison)
   $: selectedComparisonCase = selectableComparisonCases.find((item) => item.id === selectedCaseID) ?? selectableComparisonCases[0] ?? null
   $: displayedSelectedCaseID = selectedComparisonCase?.id ?? ''
-  $: runPair = compareA && compareB ? `${compareA}:${compareB}` : ''
+  $: pairHint = comparisonPairHint(runs, compareA, compareB)
+  $: runPair = pairHint ? '' : `${compareA}:${compareB}`
   $: if (runPair && runPair !== requestedPair) {
     requestedPair = runPair
     void loadComparisonCases(compareA, compareB, runPair)
@@ -143,17 +145,18 @@
   }
 
   function submit() {
-    if (!compareA || !compareB || !conditions.every(isReady)) return
+    if (!runPair || loading || !conditions.every(isReady)) return
     void onCompare(compareA, compareB, conditions.filter(isReady).map(({ feature, operator, value }) => ({ feature, operator, value })))
   }
 </script>
 
 <section class="compare-panel">
   <form class="compare-form" onsubmit={(event) => { event.preventDefault(); submit() }}>
-    <label class="run-picker run-a-picker"><span class="field-label run-label"><i aria-hidden="true">A</i>Run A</span><select bind:value={compareA} onchange={onInvalidate}><option value="">Runを選択</option>{#each runs as run}<option value={run.id}>{runOption(run)}</option>{/each}</select></label>
+    <label class="run-picker run-a-picker"><span class="field-label run-label"><i aria-hidden="true">A</i>Run A</span><select bind:value={compareA} onchange={onInvalidate} aria-describedby={pairHint ? 'comparison-pair-hint' : undefined}><option value="">Runを選択</option>{#each runs as run}<option value={run.id}>{runOption(run)}</option>{/each}</select></label>
     <span class="versus">vs</span>
-    <label class="run-picker run-b-picker"><span class="field-label run-label"><i aria-hidden="true">B</i>Run B</span><select bind:value={compareB} onchange={onInvalidate}><option value="">Runを選択</option>{#each runs as run}<option value={run.id}>{runOption(run)}</option>{/each}</select></label>
-    <button class="primary-action" type="submit" disabled={!compareA || !compareB || !conditions.every(isReady) || loading}>{loading ? '比較中…' : '比較'}</button>
+    <label class="run-picker run-b-picker"><span class="field-label run-label"><i aria-hidden="true">B</i>Run B</span><select bind:value={compareB} onchange={onInvalidate} aria-describedby={pairHint ? 'comparison-pair-hint' : undefined}><option value="">Runを選択</option>{#each runs as run}<option value={run.id}>{runOption(run)}</option>{/each}</select></label>
+    <button class="primary-action" type="submit" disabled={!runPair || !conditions.every(isReady) || loading}>{loading ? '比較中…' : '比較'}</button>
+    {#if pairHint}<p class="pair-hint" id="comparison-pair-hint">{pairHint}</p>{/if}
   </form>
 
   <div class="condition-editor">
@@ -206,19 +209,17 @@
       </dl>
       <ComparisonHistogram {comparison} />
     </div>
-  {:else if !error}
+  {:else if !error && runPair}
     <div class="empty-state compact"><strong>{loading ? '比較中…' : '比較を実行すると結果を表示します'}</strong></div>
   {/if}
 
-  <section class="comparison-visualizer-section">
+  <section class="comparison-visualizer-section" hidden={!runPair}>
     <header>
       <div><h2>ケースをビジュアライザで比較</h2><p>同じケース ID の各 Run の入力と出力を表示します。</p></div>
       {#if selectedComparisonCase}<span class="count-badge">{comparison?.filter.active ? '対象' : '共通'} {selectableComparisonCases.length}件</span>{/if}
     </header>
 
-    {#if !compareA || !compareB}
-      <div class="empty-state compact"><strong>Run A と Run B を選択してください</strong></div>
-    {:else if caseLoading}
+    {#if caseLoading}
       <div class="empty-state compact"><strong>共通ケースを読み込み中…</strong></div>
     {:else if caseError}
       <div class="visualizer-error">共通ケースを取得できません: {caseError}</div>
@@ -258,6 +259,7 @@
 <style>
   .compare-form { display: grid; grid-template-columns: 1fr 36px 1fr 100px; align-items: end; gap: 12px; padding-bottom: 20px; }
   .compare-form label { display: grid; gap: 7px; }
+  .pair-hint { grid-column: 1 / -1; margin: 0; color: var(--graphite-soft); font-size: 13px; }
   .run-label { display: flex; align-items: center; gap: 7px; }
   .run-label i, .run-means i { display: inline-grid; place-items: center; width: 20px; height: 20px; color: #fff; border-radius: 3px; font: normal 600 11px var(--mono); }
   .run-a-picker .run-label { color: var(--run-a); }

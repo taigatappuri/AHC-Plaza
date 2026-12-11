@@ -10,6 +10,7 @@
   import TuningPage from './components/TuningPage.svelte'
   import WorkersPanel from './components/WorkersPanel.svelte'
   import { errorMessage, requestJSON, requestText } from './lib/api'
+  import { comparisonPairHint, selectComparisonRuns } from './lib/comparison-runs'
   import { shortId, statusLabel } from './lib/formatters'
   import type { CaseResult, Comparison, ConfigData, DraftCondition, InputGenerateRequest, InputGenerateResult, InputGenerator, InputFeatureDefinition, Run, RunProgress, RunStatistics, Tab, TabDefinition, FeatureCondition, FeatureData, WorkersState } from './lib/types'
 
@@ -36,6 +37,7 @@
   let activeTab: Tab = 'overview'
   let runs: Run[] = []
   let runsRefreshing = false
+  let runListRequest = 0
   let includeTuning = false
   let selectedRun: Run | null = null
   let caseResults: CaseResult[] = []
@@ -113,9 +115,16 @@
   ] : []
 
   async function loadRuns() {
-    runs = await requestJSON<Run[]>(`/api/runs?include_tuning=${includeTuning}`)
-    if (!compareA && runs[0]) compareA = runs[0].id
-    if (!compareB && runs[1]) compareB = runs[1].id
+    const request = ++runListRequest
+    const latestRuns = await requestJSON<Run[]>(`/api/runs?include_tuning=${includeTuning}`)
+    if (request !== runListRequest) return
+    runs = latestRuns
+    const { a, b } = selectComparisonRuns(runs, compareA, compareB)
+    if (a !== compareA || b !== compareB) {
+      invalidateComparison()
+      compareA = a
+      compareB = b
+    }
     if (selectedRun) {
       const latest = runs.find((run) => run.id === selectedRun?.id)
       if (latest) selectedRun = latest
@@ -127,6 +136,7 @@
     catch (error) { message = errorMessage(error) }
   }
   async function compareTuningRuns(a: string, b: string) {
+    if (!a || !b || a === b) return
     includeTuning = true
     await loadRuns()
     for (const id of [a, b]) {
@@ -399,6 +409,7 @@
 
   async function compareRuns(runA: string, runB: string, conditions: FeatureCondition[] = []) {
     invalidateComparison()
+    if (comparisonPairHint(runs, runA, runB)) return
     const request = new AbortController()
     comparisonRequest = request
     try {
