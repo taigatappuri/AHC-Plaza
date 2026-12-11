@@ -138,3 +138,47 @@ func TestRunReturnsFailedForNonZeroExit(t *testing.T) {
 		t.Fatalf("stderr = %q", stderr)
 	}
 }
+
+func TestRunStreamsStdoutLinesAndWritesFile(t *testing.T) {
+	runDir := t.TempDir()
+	var lines []string
+	result, err := Run(context.Background(), Request{
+		Command:    []string{"sh", "-c", "printf 'first\\nsecond\\r\\nthird'"},
+		Dir:        runDir,
+		StdoutPath: filepath.Join(runDir, "stdout.log"),
+		StderrPath: filepath.Join(runDir, "stderr.log"),
+		Timeout:    time.Second,
+		OnStdoutLine: func(line string) {
+			lines = append(lines, line)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != StatusSucceeded {
+		t.Fatalf("status = %s", result.Status)
+	}
+	if len(lines) != 3 || lines[0] != "first" || lines[1] != "second" || lines[2] != "third" {
+		t.Fatalf("lines = %#v", lines)
+	}
+	stdout, err := os.ReadFile(filepath.Join(runDir, "stdout.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(stdout) != "first\nsecond\r\nthird" {
+		t.Fatalf("stdout = %q", stdout)
+	}
+}
+
+func TestLineCallbackWriterDropsOversizedLineAndContinues(t *testing.T) {
+	var lines []string
+	w := &lineCallbackWriter{onLine: func(line string) { lines = append(lines, line) }}
+	huge := strings.Repeat("a", maxStdoutCallbackLineBytes+128)
+	if _, err := w.Write([]byte("before\n" + huge + "\nafter\n")); err != nil {
+		t.Fatal(err)
+	}
+	w.Flush()
+	if len(lines) != 2 || lines[0] != "before" || lines[1] != "after" {
+		t.Fatalf("lines = %#v", lines)
+	}
+}

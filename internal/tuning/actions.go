@@ -268,3 +268,13 @@ func (m *Manager) LiveStudy(s domain.TuningStudy) (domain.TuningStudy, bool) {
 	}
 	return s, true
 }
+
+func (m *Manager) LiveProgress(id string) *TrialProgress {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a := m.active[id]
+	if a == nil {
+		return nil
+	}
+	return cloneTrialProgress(a.trialProgress)
+}

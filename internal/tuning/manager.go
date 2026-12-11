@@ -71,12 +71,24 @@ type Manifest struct {
 
 	WorkerSettings distributed.WorkerSettings `json:"worker_settings,omitempty"`
 }
+// TrialProgress は現在評価中の基準Runまたは候補Trialにおけるテストケース進捗です。
+type TrialProgress struct {
+	IsBaseline     bool                                `json:"is_baseline"`
+	TrialNumber    *int                                `json:"trial_number,omitempty"`
+	RunID          string                              `json:"run_id"`
+	Phase          string                              `json:"phase"`
+	CompletedCases int                                 `json:"completed_cases"`
+	TotalCases     int                                 `json:"total_cases"`
+	Workers        []distributed.WorkerProgressSummary `json:"workers,omitempty"`
+}
+
 type activity struct {
-	cancel       context.CancelFunc
-	pause        atomic.Bool
-	done         chan struct{}
-	started      time.Time
-	priorElapsed float64
+	cancel        context.CancelFunc
+	pause         atomic.Bool
+	done          chan struct{}
+	started       time.Time
+	priorElapsed  float64
+	trialProgress *TrialProgress
 }
 type Manager struct {
 	operationMu               sync.Mutex
@@ -671,7 +683,8 @@ func (m *Manager) run(ctx context.Context, a *activity, s *domain.TuningStudy, v
 			fail(e)
 			return
 		}
-		value, evalErr := m.evaluate(ctx, *s, v, t.RunID, t.Params)
+		trialNum := t.Number
+		value, evalErr := m.evaluateWithProgress(ctx, *s, v, t.RunID, t.Params, &trialNum)
 		var candidateErr *CandidateError
 		if evalErr != nil && v.Request.Distributed && ctx.Err() == nil && !errors.As(evalErr, &candidateErr) {
 			// 環境障害をOptunaへ通知せず、保存済みのRUNNING候補を再開時に引き継ぐ。
@@ -752,6 +765,50 @@ type CandidateError struct{ Err error }
 func (e *CandidateError) Error() string { return e.Err.Error() }
 func (e *CandidateError) Unwrap() error { return e.Err }
 func (m *Manager) evaluate(ctx context.Context, s domain.TuningStudy, v Manifest, runID string, values map[string]float64) (float64, error) {
+	return m.evaluateWithProgress(ctx, s, v, runID, values, nil)
+}
+
+func (m *Manager) setTrialProgress(studyID string, progress *TrialProgress) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if a := m.active[studyID]; a != nil {
+		a.trialProgress = cloneTrialProgress(progress)
+	}
+}
+
+func (m *Manager) clearTrialProgress(studyID, runID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if a := m.active[studyID]; a != nil && a.trialProgress != nil && a.trialProgress.RunID == runID {
+		a.trialProgress = nil
+	}
+}
+
+func cloneTrialProgress(src *TrialProgress) *TrialProgress {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.TrialNumber != nil {
+		n := *src.TrialNumber
+		cp.TrialNumber = &n
+	}
+	if len(src.Workers) > 0 {
+		cp.Workers = append([]distributed.WorkerProgressSummary(nil), src.Workers...)
+	}
+	return &cp
+}
+
+func (m *Manager) evaluateWithProgress(ctx context.Context, s domain.TuningStudy, v Manifest, runID string, values map[string]float64, trialNumber *int) (float64, error) {
+	totalCases := len(v.Prepared.Inputs)
+	m.setTrialProgress(s.ID, &TrialProgress{
+		IsBaseline:  trialNumber == nil,
+		TrialNumber: trialNumber,
+		RunID:       runID,
+		Phase:       "preparing",
+		TotalCases:  totalCases,
+	})
+	defer m.clearTrialProgress(s.ID, runID)
 	defer func() {
 		if e := m.cleanupTuningRunCache(s.ID, runID); e != nil {
 			fmt.Fprintln(os.Stderr, "tuning cache cleanup:", e)
@@ -795,6 +852,32 @@ func (m *Manager) evaluate(ctx context.Context, s domain.TuningStudy, v Manifest
 		WorkerSettings:      v.WorkerSettings,
 		ScheduleMode:        v.Request.ScheduleMode,
 		TimeScaling:         v.Request.TimeScaling,
+		OnProgress: func(p distributed.RunProgress) {
+			phase := "preparing"
+			if p.CompletedCases > 0 {
+				phase = "running"
+			} else {
+				for _, w := range p.Workers {
+					if w.Status == "running" || w.Status == "done" {
+						phase = "running"
+						break
+					}
+				}
+			}
+			total := p.TotalCases
+			if total <= 0 {
+				total = totalCases
+			}
+			m.setTrialProgress(s.ID, &TrialProgress{
+				IsBaseline:     trialNumber == nil,
+				TrialNumber:    trialNumber,
+				RunID:          runID,
+				Phase:          phase,
+				CompletedCases: p.CompletedCases,
+				TotalCases:     total,
+				Workers:        p.Workers,
+			})
+		},
 	}, m.Store)
 	if e != nil {
 		if summary.RunID != "" && summary.ExitCode >= 0 && !errors.Is(e, distributed.ErrWorkerUnavailable) && (summary.Status == domain.RunFailed || summary.Status == domain.RunCancelled) {

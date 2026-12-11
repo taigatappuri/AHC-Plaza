@@ -172,7 +172,7 @@ func (s *Server) handleTuning(w http.ResponseWriter, r *http.Request) {
 					f.Close()
 				}
 			}
-			writeJSON(w, 200, map[string]any{"study": study, "manifest": manifest, "usage_bytes": s.Tuning.Usage(id), "active": active, "can_launch": s.Tuning.CanLaunch(), "worker_log": workerLog})
+			writeJSON(w, 200, map[string]any{"study": study, "manifest": manifest, "usage_bytes": s.Tuning.Usage(id), "active": active, "can_launch": s.Tuning.CanLaunch(), "worker_log": workerLog, "trial_progress": s.Tuning.LiveProgress(id)})
 		}
 		return
 	}
@@ -209,7 +209,7 @@ func (s *Server) handleTuning(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
-		ticker := time.NewTicker(time.Second)
+		ticker := time.NewTicker(500 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			study, e := s.Store.GetStudy(r.Context(), id)
@@ -217,7 +217,7 @@ func (s *Server) handleTuning(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			study, active := s.Tuning.LiveStudy(study)
-			writeSSE(w, map[string]any{"study": study, "active": active})
+			writeSSE(w, map[string]any{"study": study, "active": active, "trial_progress": s.Tuning.LiveProgress(id)})
 			f.Flush()
 			select {
 			case <-r.Context().Done():
