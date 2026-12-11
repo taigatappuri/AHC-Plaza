@@ -232,5 +232,5 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/visualizer/download", s.handleVisualizerDownload)
 	mux.HandleFunc("GET /visualizer/", s.handleVisualizerAsset)
 	mux.HandleFunc("GET /", s.handleStatic)
-	return securityHeaders(mux)
+	return securityHeaders(http.NewCrossOriginProtection().Handler(mux))
 }
