@@ -13,6 +13,53 @@ import (
 	"time"
 )
 
+func TestDirectoryCacheChecksContentHash(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "src"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "src", "main.txt")
+	if err := os.WriteFile(file, []byte("first"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	first, hash, err := ArchiveDirectory(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("second"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := ArchiveDirectory(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := NewWorkerCache(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.gcWG.Wait()
+	for _, sub := range []string{"tools", "projects"} {
+		dir := filepath.Join(c.Root, sub, hash)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".ready"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c.HasTools(hash) || c.HasProject(hash) {
+		t.Fatal("旧版の未検証のキャッシュが再利用されました")
+	}
+	for name, put := range map[string]func(string, []byte) error{"tools": c.PutTools, "project": c.PutProject} {
+		if err := put(hash, second); err == nil {
+			t.Errorf("%s が異なる内容を同じハッシュで受け付けました", name)
+		}
+		if err := put(hash, first); err != nil {
+			t.Fatalf("%s の正しい内容を再送できません: %v", name, err)
+		}
+	}
+}
+
 func TestWorkerSessionIsolationAndCleanup(t *testing.T) {
 	ws, err := NewWorkerServer(WorkerServerOptions{DataDir: t.TempDir(), Token: "test", MaxCacheBytes: 1024})
 	if err != nil {
@@ -56,7 +103,7 @@ func TestWorkerSessionIsolationAndCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	base, _ := ws.Cache.ToolsDir(toolHash)
-	marker := filepath.Join(base, ".ready")
+	marker := filepath.Join(base, verifiedDirectoryMarker)
 	old := time.Now().Add(-time.Hour)
 	if err := os.Chtimes(marker, old, old); err != nil {
 		t.Fatal(err)

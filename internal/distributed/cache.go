@@ -165,7 +165,7 @@ func (c *WorkerCache) HasTools(hash string) bool {
 	if err != nil {
 		return false
 	}
-	marker := filepath.Join(base, ".ready")
+	marker := filepath.Join(base, verifiedDirectoryMarker)
 	if _, err := os.Stat(marker); err != nil {
 		return false
 	}
@@ -214,13 +214,13 @@ func (c *WorkerCache) PutTools(hash string, tarGz []byte) error {
 	}
 	defer os.RemoveAll(tmpDir)
 	srcDir := filepath.Join(tmpDir, "src")
-	if err := ExtractTarGz(bytes.NewReader(tarGz), srcDir, 512<<20); err != nil {
+	if err := extractTarGz(bytes.NewReader(tarGz), srcDir, 512<<20, hash, nil); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Join(tmpDir, "cargo-target"), 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(tmpDir, ".ready"), []byte(nowRFC3339()+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpDir, verifiedDirectoryMarker), []byte(nowRFC3339()+"\n"), 0o644); err != nil {
 		return err
 	}
 	_ = os.RemoveAll(base)
@@ -243,7 +243,7 @@ func (c *WorkerCache) HasProject(hash string) bool {
 	if err != nil {
 		return false
 	}
-	marker := filepath.Join(base, ".ready")
+	marker := filepath.Join(base, verifiedDirectoryMarker)
 	if _, err := os.Stat(marker); err != nil {
 		return false
 	}
@@ -268,10 +268,10 @@ func (c *WorkerCache) PutProject(hash string, tarGz []byte) error {
 	}
 	defer os.RemoveAll(tmpDir)
 	srcDir := filepath.Join(tmpDir, "src")
-	if err := ExtractTarGz(bytes.NewReader(tarGz), srcDir, 512<<20); err != nil {
+	if err := extractTarGz(bytes.NewReader(tarGz), srcDir, 512<<20, hash, nil); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(tmpDir, ".ready"), []byte(nowRFC3339()+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpDir, verifiedDirectoryMarker), []byte(nowRFC3339()+"\n"), 0o644); err != nil {
 		return err
 	}
 	_ = os.RemoveAll(base)
@@ -342,7 +342,7 @@ func (c *WorkerCache) EnforceLimit() {
 			}
 			mt := info.ModTime()
 			if sub != "blobs" {
-				if mi, err := os.Stat(filepath.Join(p, ".ready")); err == nil {
+				if mi, err := os.Stat(filepath.Join(p, verifiedDirectoryMarker)); err == nil {
 					mt = mi.ModTime()
 				}
 			}

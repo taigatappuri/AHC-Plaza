@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -145,7 +147,6 @@ func ArchiveDirectory(root string, excludeTopDirs map[string]bool) ([]byte, stri
 		rel  string
 		abs  string
 		mode os.FileMode
-		size int64
 		dir  bool
 	}
 	var entries []entry
@@ -182,7 +183,7 @@ func ArchiveDirectory(root string, excludeTopDirs map[string]bool) ([]byte, stri
 		if !fi.Mode().IsRegular() {
 			return fmt.Errorf("通常ファイル以外は同期できません: %s", slashRel)
 		}
-		entries = append(entries, entry{rel: slashRel, abs: path, mode: fi.Mode().Perm(), size: fi.Size()})
+		entries = append(entries, entry{rel: slashRel, abs: path, mode: fi.Mode().Perm()})
 		return nil
 	})
 	if err != nil {
@@ -200,7 +201,7 @@ func ArchiveDirectory(root string, excludeTopDirs map[string]bool) ([]byte, stri
 
 	for _, e := range entries {
 		if e.dir {
-			_, _ = fmt.Fprintf(hasher, "D:%s:%o\n", e.rel, e.mode)
+			io.WriteString(hasher, directoryHashRecord(e.rel, e.mode, nil))
 			hdr := &tar.Header{
 				Name:     e.rel + "/",
 				Mode:     int64(e.mode),
@@ -216,7 +217,7 @@ func ArchiveDirectory(root string, excludeTopDirs map[string]bool) ([]byte, stri
 			return nil, "", err
 		}
 		sum := sha256.Sum256(data)
-		_, _ = fmt.Fprintf(hasher, "F:%s:%o:%x\n", e.rel, e.mode, sum)
+		io.WriteString(hasher, directoryHashRecord(e.rel, e.mode, sum[:]))
 		hdr := &tar.Header{
 			Name:     e.rel,
 			Mode:     int64(e.mode),
@@ -239,8 +240,19 @@ func ArchiveDirectory(root string, excludeTopDirs map[string]bool) ([]byte, stri
 	return buf.Bytes(), hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-// ExtractTarGz は tar.gz を destination に安全に展開します（パストラバーサルおよびシンボリックリンク拒否）。
+func directoryHashRecord(name string, mode os.FileMode, fileHash []byte) string {
+	if fileHash == nil {
+		return fmt.Sprintf("D:%s:%o\n", name, mode)
+	}
+	return fmt.Sprintf("F:%s:%o:%x\n", name, mode, fileHash)
+}
+
+// ExtractTarGz は通常ファイルとディレクトリだけを destination に展開する。
 func ExtractTarGz(reader io.Reader, destination string, maxBytes int64) error {
+	return extractTarGz(reader, destination, maxBytes, "", nil)
+}
+
+func extractTarGz(reader io.Reader, destination string, maxBytes int64, expectedHash string, allowed map[string]bool) error {
 	if maxBytes <= 0 {
 		maxBytes = 512 << 20
 	}
@@ -258,6 +270,7 @@ func ExtractTarGz(reader io.Reader, destination string, maxBytes int64) error {
 		return err
 	}
 	var total int64
+	records := make(map[string]string)
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -266,6 +279,9 @@ func ExtractTarGz(reader io.Reader, destination string, maxBytes int64) error {
 		if err != nil {
 			return fmt.Errorf("tarを展開できません: %w", err)
 		}
+		if allowed != nil && (hdr.Typeflag != tar.TypeReg || !allowed[hdr.Name]) {
+			return fmt.Errorf("チャンクの成果物に含められないパスです: %q", hdr.Name)
+		}
 		cleaned := filepath.Clean(filepath.FromSlash(hdr.Name))
 		if cleaned == "." || cleaned == "" {
 			continue
@@ -273,14 +289,21 @@ func ExtractTarGz(reader io.Reader, destination string, maxBytes int64) error {
 		if filepath.IsAbs(cleaned) || !filepath.IsLocal(cleaned) {
 			return fmt.Errorf("不正なアーカイブパスです: %q", hdr.Name)
 		}
+		if _, exists := records[cleaned]; exists {
+			return fmt.Errorf("アーカイブ内のパスが重複しています: %q", hdr.Name)
+		}
 		target := filepath.Join(absDest, cleaned)
 		relCheck, err := filepath.Rel(absDest, target)
 		if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
 			return fmt.Errorf("展開先外のパスです: %q", hdr.Name)
 		}
+		originalMode := os.FileMode(hdr.Mode).Perm()
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			mode := os.FileMode(hdr.Mode) & 0o777
+			if expectedHash != "" {
+				records[cleaned] = directoryHashRecord(cleaned, originalMode, nil)
+			}
+			mode := originalMode
 			if mode == 0 {
 				mode = 0o755
 			}
@@ -288,10 +311,13 @@ func ExtractTarGz(reader io.Reader, destination string, maxBytes int64) error {
 				return err
 			}
 		case tar.TypeReg:
+			if hdr.Size > maxBytes-total {
+				return fmt.Errorf("展開サイズが上限(%d bytes)を超えました", maxBytes)
+			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
-			mode := os.FileMode(hdr.Mode) & 0o777
+			mode := originalMode
 			if mode == 0 {
 				mode = 0o644
 			}
@@ -299,7 +325,12 @@ func ExtractTarGz(reader io.Reader, destination string, maxBytes int64) error {
 			if err != nil {
 				return err
 			}
-			n, copyErr := io.Copy(f, io.LimitReader(tr, maxBytes-total+1))
+			var dst io.Writer = f
+			hasher := sha256.New()
+			if expectedHash != "" {
+				dst = io.MultiWriter(f, hasher)
+			}
+			n, copyErr := io.Copy(dst, io.LimitReader(tr, maxBytes-total+1))
 			closeErr := f.Close()
 			if copyErr != nil {
 				return copyErr
@@ -307,12 +338,33 @@ func ExtractTarGz(reader io.Reader, destination string, maxBytes int64) error {
 			if closeErr != nil {
 				return closeErr
 			}
+			if expectedHash != "" {
+				records[cleaned] = directoryHashRecord(cleaned, originalMode, hasher.Sum(nil))
+			} else if allowed != nil {
+				records[cleaned] = ""
+			}
 			total += n
 			if total > maxBytes {
 				return fmt.Errorf("展開サイズが上限(%d bytes)を超えました", maxBytes)
 			}
 		default:
 			return fmt.Errorf("サポート外のファイル種別です: %q", hdr.Name)
+		}
+	}
+	// tar の終端の後にある gzip のチェックサムまで確認する。
+	if _, err := io.CopyN(io.Discard, gz, maxBytes-total+1); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("展開サイズが上限(%d bytes)を超えました", maxBytes)
+	}
+	if expectedHash != "" {
+		hasher := sha256.New()
+		for _, path := range slices.Sorted(maps.Keys(records)) {
+			io.WriteString(hasher, records[path])
+		}
+		if hex.EncodeToString(hasher.Sum(nil)) != expectedHash {
+			return errors.New("受信したディレクトリの内容とハッシュが一致しません")
 		}
 	}
 	return nil
