@@ -204,14 +204,10 @@ func (m *Manager) Usage(id string) int64 {
 		return 0
 	}
 	total := directorySize(dir)
-	ts, _ := m.Store.Trials(context.Background(), id, 0, 10000)
-	s, e := m.Store.GetStudy(context.Background(), id)
+	// 再試行前のRunもディスクに残るため、Studyに所属する全Runを集計する。
+	ids, e := m.Store.TuningRunIDs(context.Background(), id)
 	if e != nil {
 		return total
-	}
-	ids := []string{s.BaselineRun}
-	for _, t := range ts {
-		ids = append(ids, t.RunID)
 	}
 	for _, id := range ids {
 		if id == "" {

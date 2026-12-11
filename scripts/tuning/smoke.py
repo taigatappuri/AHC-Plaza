@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Exercise the release executable with real C++/pahcer and no Python on PATH."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import sqlite3
@@ -71,6 +73,45 @@ def assert_tuning_targets_removed(root, study_id):
     copied_sources = [run_id for run_id in run_ids if (root / 'ahc-plaza/runs' / run_id / 'workspace/main.cpp').exists()]
     assert not copied_sources, f'tuning project copies remain: {copied_sources}'
 
+def check_remote_retry(binary, root, environment, run):
+    @contextmanager
+    def worker(port):
+        proc = subprocess.Popen(
+            [binary, 'worker', 'serve', '--listen', f'127.0.0.1:{port}', '--token', 'smoke',
+             '--threads', '1', '--data-dir', str(root.parent / 'worker')],
+            cwd=root, env=environment, stdout=subprocess.PIPE, text=True)
+        try:
+            line = proc.stdout.readline()
+            match = re.search(r'listening on 127\.0\.0\.1:(\d+)', line)
+            assert match, line
+            yield int(match.group(1))
+        finally:
+            proc.terminate()
+            proc.communicate(timeout=15)
+
+    def last_trial():
+        with sqlite3.connect(root / 'ahc-plaza/ahc-plaza.db') as db:
+            row, = db.execute('SELECT data FROM tuning_trials WHERE study_id=? ORDER BY number DESC LIMIT 1', (study_id,)).fetchone()
+        return json.loads(row)
+
+    with worker(0) as port:
+        run('workers', 'add', '--name', 'smoke', '--url', f'http://127.0.0.1:{port}', '--token', 'smoke', '--threads', '1')
+        first = json.loads(run('tune', '--solver', 'solver/main.cpp', '--input-dir', 'ahc-plaza/inputs/train',
+                               '--trials', '1', '--distributed', '--no-local').stdout)
+        assert first['completed'] == 1, first
+        study_id = first['id']
+    failed = run('tune', 'resume', '--study', study_id, '--additional-trials', '1', success=False)
+    status = json.loads(failed.stdout)
+    assert failed.returncode != 0 and status['failed'] == 0 and status['completed'] == 1, status
+    pending = last_trial()
+    assert pending['number'] == 1 and pending['status'] == 'RUNNING' and not pending['delivered'], pending
+    with worker(port):
+        recovered = json.loads(run('tune', 'resume', '--study', study_id).stdout)
+    assert recovered['status'] == 'completed' and recovered['completed'] == 2 and recovered['failed'] == 0, recovered
+    retried = last_trial()
+    assert retried['status'] == 'COMPLETE' and retried['delivered'] and retried['run_id'] != pending['run_id'], retried
+    assert all(retried[key] == pending[key] for key in ('number', 'params', 'request_id')), (pending, retried)
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary', required=True)
@@ -89,7 +130,7 @@ def main():
             if not resolved:
                 raise RuntimeError(f'{command} is required for this integration test')
             (path / command).symlink_to(resolved)
-        environment = {**os.environ, 'PATH': str(path), 'HTTP_PROXY':'http://127.0.0.1:1', 'HTTPS_PROXY':'http://127.0.0.1:1', 'ALL_PROXY':'http://127.0.0.1:1', 'NO_PROXY':''}
+        environment = {**os.environ, 'PATH': str(path), 'HTTP_PROXY':'http://127.0.0.1:1', 'HTTPS_PROXY':'http://127.0.0.1:1', 'ALL_PROXY':'http://127.0.0.1:1', 'NO_PROXY':'127.0.0.1', 'AHC_PLAZA_WORKERS_CONFIG': str(temporary_root / 'workers.toml')}
         def run(*command, success=True):
             result = subprocess.run([binary, *command], cwd=root, env=environment, capture_output=True, text=True, timeout=240)
             if success and result.returncode:
@@ -100,6 +141,7 @@ def main():
         ordinary = json.loads(run('run', '--solver', 'solver/main.cpp', '--input-dir', 'ahc-plaza/inputs/train', '--threads', '1', '--json').stdout)
         assert (root / 'ahc-plaza/runs' / ordinary['run_id'] / 'workspace/main.cpp').exists()
         assert not (root / 'ahc-plaza/runtime').exists()
+        check_remote_retry(binary, root, environment, run)
         original = (root / 'solver/main.cpp').read_bytes()
         print(f'Running {args.trials} real candidates...', flush=True)
         result = json.loads(run('tune', '--solver', 'solver/main.cpp', '--input-dir', 'ahc-plaza/inputs/train', '--trials', str(args.trials), '--threads', '1').stdout)

@@ -335,7 +335,7 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 		if err := ctx.Err(); err != nil {
 			return ScheduleResult{Status: domain.RunCancelled, Error: err.Error(), Progress: snap}, err
 		}
-		err := errors.New("準備に成功した計算資源がありません: " + strings.Join(snap.Warnings, "; "))
+		err := fmt.Errorf("%w: 準備に成功した計算資源がありません: %s", ErrWorkerUnavailable, strings.Join(snap.Warnings, "; "))
 		return ScheduleResult{
 			Status:   domain.RunFailed,
 			Error:    err.Error(),
@@ -675,8 +675,8 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 		retErr = ctx.Err()
 	case completedCount < totalCases:
 		status = domain.RunFailed
-		errText = fmt.Sprintf("全ケースを完了できませんでした (%d/%d)", completedCount, totalCases)
-		retErr = errors.New(errText)
+		retErr = fmt.Errorf("%w: 全ケースを完了できませんでした (%d/%d): %s", ErrWorkerUnavailable, completedCount, totalCases, strings.Join(finalSnap.Warnings, "; "))
+		errText = retErr.Error()
 	default:
 		status = domain.RunSucceeded
 	}

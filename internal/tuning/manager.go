@@ -521,26 +521,37 @@ func (m *Manager) run(ctx context.Context, a *activity, s *domain.TuningStudy, v
 		return
 	}
 	// 新しい候補の取得前に保存済み結果とOptunaを照合します。
-	trials, e := m.Store.Trials(ctx, s.ID, 0, 10000)
+	savedTrials, e := m.Store.Trials(ctx, s.ID, 0, 10000)
 	if e != nil {
 		fail(e)
 		return
 	}
-	for i := range trials {
-		t := &trials[i]
+	trials := make([]domain.TuningTrial, 0, len(savedTrials))
+	for i := range savedTrials {
+		t := &savedTrials[i]
 		if t.RequestID == s.PendingRequest {
 			s.PendingRequest = ""
 		}
+		m.cleanupSavedTuningRunCaches(s.ID, "", []domain.TuningTrial{*t})
 		if t.Status == "RUNNING" {
 			m.recoverTrial(ctx, t, len(v.Prepared.Inputs))
+			if v.Request.Distributed && t.Status != "COMPLETE" {
+				// 同じrequest_idで再度askすると、Optunaは未確定の候補を返す。
+				if e = m.Store.FailActiveRun(ctx, t.RunID); e != nil {
+					fail(e)
+					return
+				}
+				s.PendingRequest = t.RequestID
+				continue
+			}
 		}
-		m.cleanupSavedTuningRunCaches(s.ID, "", []domain.TuningTrial{*t})
 		if !t.Delivered {
 			if e = m.deliver(ctx, w, t); e != nil {
 				fail(e)
 				return
 			}
 		}
+		trials = append(trials, *t)
 	}
 	m.cleanupSavedTuningRunCaches(s.ID, s.BaselineRun, nil)
 	if s.BaselineValue == nil {
@@ -602,10 +613,7 @@ func (m *Manager) run(ctx context.Context, a *activity, s *domain.TuningStudy, v
 		fail(e)
 		return
 	}
-	consecutive := 0
-	for i := len(trials) - 1; i >= 0 && trials[i].Status != "COMPLETE"; i-- {
-		consecutive++
-	}
+	consecutive := consecutiveCandidateFailures(trials, v.Request.Distributed)
 	for len(trials) < s.Trials {
 		if ctx.Err() != nil || a.pause.Load() {
 			s.Status = "paused"
@@ -664,6 +672,12 @@ func (m *Manager) run(ctx context.Context, a *activity, s *domain.TuningStudy, v
 			return
 		}
 		value, evalErr := m.evaluate(ctx, *s, v, t.RunID, t.Params)
+		var candidateErr *CandidateError
+		if evalErr != nil && v.Request.Distributed && ctx.Err() == nil && !errors.As(evalErr, &candidateErr) {
+			// 環境障害をOptunaへ通知せず、保存済みのRUNNING候補を再開時に引き継ぐ。
+			fail(fmt.Errorf("候補 #%d の実行環境を確認して再開してください: %w", t.Number, evalErr))
+			return
+		}
 		t.Status = "COMPLETE"
 		if evalErr == nil {
 			t.Value = &value
@@ -698,12 +712,9 @@ func (m *Manager) run(ctx context.Context, a *activity, s *domain.TuningStudy, v
 			fail(e)
 			return
 		}
-		if evalErr != nil {
-			var candidateErr *CandidateError
-			if !errors.As(evalErr, &candidateErr) {
-				fail(evalErr)
-				return
-			}
+		if evalErr != nil && !errors.As(evalErr, &candidateErr) {
+			fail(evalErr)
+			return
 		}
 	}
 	s.Status = "completed"
@@ -718,6 +729,22 @@ func baselineRetryClassification(status domain.RunStatus) (retry, active bool) {
 	default:
 		return false, false
 	}
+}
+
+func consecutiveCandidateFailures(trials []domain.TuningTrial, distributed bool) int {
+	count := 0
+	for i := len(trials) - 1; i >= 0; i-- {
+		t := trials[i]
+		if t.Status == "COMPLETE" {
+			break
+		}
+		// 旧版の分散Runは障害の種類を保存していない。既知の通信・割り当て失敗を区別する。
+		if distributed && (strings.HasPrefix(t.Reason, "準備に成功した計算資源がありません:") || strings.HasPrefix(t.Reason, "全ケースを完了できませんでした (")) {
+			continue
+		}
+		count++
+	}
+	return count
 }
 
 type CandidateError struct{ Err error }
@@ -769,7 +796,7 @@ func (m *Manager) evaluate(ctx context.Context, s domain.TuningStudy, v Manifest
 		TimeScaling:         v.Request.TimeScaling,
 	}, m.Store)
 	if e != nil {
-		if summary.RunID != "" && summary.ExitCode >= 0 && (summary.Status == domain.RunFailed || summary.Status == domain.RunCancelled) {
+		if summary.RunID != "" && summary.ExitCode >= 0 && !errors.Is(e, distributed.ErrWorkerUnavailable) && (summary.Status == domain.RunFailed || summary.Status == domain.RunCancelled) {
 			return 0, &CandidateError{e}
 		}
 		return 0, e
