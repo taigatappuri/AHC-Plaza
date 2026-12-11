@@ -36,6 +36,11 @@
   $: displayLabel = selectedOption ? selectedOption.label : placeholder
   $: isPlaceholder = !selectedOption || (selectedOption.value === '' && selectedOption.disabled)
 
+  const optionID = (index: number) => `${listboxID}-option-${index}`
+  $: activeOptionID = open && options[highlightedIndex] && !options[highlightedIndex].disabled
+    ? optionID(highlightedIndex)
+    : undefined
+
   function firstEnabledIndex(from = 0, step = 1): number {
     if (options.length === 0) return -1
     for (let i = 0; i < options.length; i++) {
@@ -194,7 +199,8 @@
     role="combobox"
     aria-haspopup="listbox"
     aria-expanded={open}
-    aria-controls={listboxID}
+    aria-controls={open ? listboxID : undefined}
+    aria-activedescendant={activeOptionID}
     aria-label={ariaLabel || undefined}
     aria-describedby={ariaDescribedBy}
     {disabled}
@@ -229,6 +235,8 @@
           <button
             type="button"
             role="option"
+            id={optionID(index)}
+            tabindex="-1"
             data-option-index={index}
             aria-selected={selected}
             disabled={opt.disabled}
