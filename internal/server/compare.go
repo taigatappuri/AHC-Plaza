@@ -32,9 +32,16 @@ type comparisonFilterSummary struct {
 	UnreadableCount   int                `json:"unreadable_count"`
 }
 
+type comparisonWorkerSummary struct {
+	MismatchedCaseCount int            `json:"mismatched_case_count"`
+	WorkersA            map[string]int `json:"workers_a"`
+	WorkersB            map[string]int `json:"workers_b"`
+}
+
 type comparisonResponse struct {
 	statistics.Comparison
-	Filter comparisonFilterSummary `json:"filter"`
+	Filter           comparisonFilterSummary `json:"filter"`
+	WorkerComparison comparisonWorkerSummary `json:"worker_comparison"`
 }
 
 func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
@@ -89,7 +96,39 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filterSummary.MatchedCaseCount = comparison.CaseCount
-	writeJSON(w, http.StatusOK, comparisonResponse{Comparison: comparison, Filter: filterSummary})
+	workerComparison := summarizeWorkerComparison(casesA, casesB)
+	writeJSON(w, http.StatusOK, comparisonResponse{Comparison: comparison, Filter: filterSummary, WorkerComparison: workerComparison})
+}
+
+func summarizeWorkerComparison(casesA, casesB []domain.CaseResult) comparisonWorkerSummary {
+	byB := make(map[string]domain.CaseResult, len(casesB))
+	for _, c := range casesB {
+		byB[c.InputCaseID] = c
+	}
+	summary := comparisonWorkerSummary{
+		WorkersA: make(map[string]int),
+		WorkersB: make(map[string]int),
+	}
+	normalizeWorker := func(name string) string {
+		if strings.TrimSpace(name) == "" {
+			return "local"
+		}
+		return strings.TrimSpace(name)
+	}
+	for _, a := range casesA {
+		b, ok := byB[a.InputCaseID]
+		if !ok {
+			continue
+		}
+		wa := normalizeWorker(a.WorkerName)
+		wb := normalizeWorker(b.WorkerName)
+		summary.WorkersA[wa]++
+		summary.WorkersB[wb]++
+		if wa != wb {
+			summary.MismatchedCaseCount++
+		}
+	}
+	return summary
 }
 
 func normalizeAndValidateConditions(conditions []featureCondition, inputFormat config.InputFormatConfig) error {

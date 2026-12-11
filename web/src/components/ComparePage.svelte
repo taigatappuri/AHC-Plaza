@@ -60,6 +60,10 @@
   const signedPercent = (value: number) => `${value > 0 ? '+' : ''}${(value * 100).toFixed(2)}%`
   const differenceLabel = () => objective === 'max' ? 'A − B' : 'B − A'
   const pValue = (value: number) => value < 0.001 ? 'p < 0.001' : `p = ${value.toFixed(3)}`
+  const formatWorkerBreakdown = (counts: Record<string, number>) => Object.entries(counts)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, count]) => `${name}: ${count}件`)
+    .join(' / ')
 
   $: runA = runs.find((run) => run.id === compareA) ?? null
   $: runB = runs.find((run) => run.id === compareB) ?? null
@@ -182,6 +186,13 @@
         <span>{comparison.filter.matched_case_count} / {comparison.filter.original_case_count}ケース</span>
       </div>
       {#if comparison.filter.active}<code>{conditionText(comparison)}</code>{/if}
+      {#if comparison.worker_comparison && comparison.worker_comparison.mismatched_case_count > 0}
+        <div class="worker-mismatch-warning" role="alert">
+          <strong>実行した計算資源が異なるケースが {comparison.worker_comparison.mismatched_case_count} 件あります</strong>
+          <span>マシン性能差がスコア比較に影響している可能性があります（同一条件の比較には「決定的割り当て」の利用を推奨します）。</span>
+          <small class="mono">Run A: {formatWorkerBreakdown(comparison.worker_comparison.workers_a)} ｜ Run B: {formatWorkerBreakdown(comparison.worker_comparison.workers_b)}</small>
+        </div>
+      {/if}
       <dl class="run-means">
         <div class="run-a-mean"><dt><i aria-hidden="true">A</i>Run A 平均</dt><dd>{formatScore(comparison.mean_a)}</dd></div>
         <div class="run-b-mean"><dt><i aria-hidden="true">B</i>Run B 平均</dt><dd>{formatScore(comparison.mean_b)}</dd></div>
@@ -248,6 +259,9 @@
   .run-b-picker .run-label i, .run-b-mean i { background: var(--run-b); }
   .run-a-picker select { border-color: color-mix(in srgb, var(--run-a) 52%, var(--rule-strong)); box-shadow: inset 3px 0 var(--run-a); }
   .run-b-picker select { border-color: color-mix(in srgb, var(--run-b) 52%, var(--rule-strong)); box-shadow: inset 3px 0 var(--run-b); }
+  .worker-mismatch-warning { display: grid; gap: 4px; margin: 12px 0; padding: 10px 12px; background: color-mix(in srgb, var(--failure) 9%, var(--paper)); border: 1px solid color-mix(in srgb, var(--failure) 45%, var(--rule)); color: var(--graphite); font-size: 12px; }
+  .worker-mismatch-warning strong { color: var(--failure); }
+  .worker-mismatch-warning small { color: var(--pencil); font-size: 11px; }
   .versus { padding-bottom: 11px; color: var(--pencil); font: 12px var(--mono); text-align: center; }
   .condition-editor { display: grid; gap: 10px; padding: 16px 20px; background: var(--paper); }
   .condition-editor header { display: flex; justify-content: space-between; color: var(--graphite-soft); font-size: 12px; }

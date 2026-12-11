@@ -57,6 +57,7 @@ export type CaseResult = {
   score: number
   execution_time_ns: number
   status: string
+  worker_name?: string
 }
 
 export type ConfigData = {
@@ -145,6 +146,12 @@ export type ComparisonPair = {
   difference: number
 }
 
+export type ComparisonWorkerSummary = {
+  mismatched_case_count: number
+  workers_a: Record<string, number>
+  workers_b: Record<string, number>
+}
+
 export type Comparison = {
   case_count: number
   mean_a: number
@@ -160,6 +167,7 @@ export type Comparison = {
   confidence_high: number | null
   significant: boolean
   filter: ComparisonFilter
+  worker_comparison?: ComparisonWorkerSummary
   pairs: ComparisonPair[]
 }
 
