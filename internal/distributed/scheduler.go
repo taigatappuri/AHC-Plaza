@@ -48,6 +48,7 @@ type ScheduleOptions struct {
 	InvalidScore  float64
 	ScheduleMode  string // "deterministic" or "dynamic"
 	TimeScaling   bool
+	PinWorkers    bool // 固定割り当てのチューニングでは、別の計算資源へケースを移さない。
 	OnProgress    func(RunProgress)
 }
 
@@ -356,6 +357,15 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 	}
 	defer onEachWorker(func(w Worker, ctx context.Context) { _ = w.Cleanup(ctx, opts.RunID) })
 
+	if opts.PinWorkers && len(prepared) != len(sortedWorkers) {
+		snap := emitProgress()
+		if err := ctx.Err(); err != nil {
+			return ScheduleResult{Status: domain.RunCancelled, Error: err.Error(), Progress: snap}, err
+		}
+		err := fmt.Errorf("%w: 固定した計算資源を準備できません: %s", ErrWorkerUnavailable, strings.Join(snap.Warnings, " / "))
+		return ScheduleResult{Status: domain.RunFailed, Error: err.Error(), Warnings: snap.Warnings, Progress: snap}, err
+	}
+
 	// 2. チャンク計画
 	activeWorkers := make([]Worker, len(prepared))
 	for i, pw := range prepared {
@@ -432,6 +442,7 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 	var resultMu sync.Mutex
 	resultsBySeed := make(map[uint64]domain.CaseResult, totalCases)
 	var stdoutBuf, stderrBuf strings.Builder
+	var pinnedWorkerErr error
 	var compileErrMsg string
 	var fatalErrMsg string
 
@@ -497,6 +508,21 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 							progressMu.Lock()
 							workerProgress[wid].Status = "cancelled"
 							progressMu.Unlock()
+							return
+						}
+						if opts.PinWorkers {
+							failure := fmt.Errorf("%w: %s で固定割り当てのケースを実行できません: %v", ErrWorkerUnavailable, pw.worker.Name(), err)
+							resultMu.Lock()
+							if pinnedWorkerErr == nil {
+								pinnedWorkerErr = failure
+							}
+							resultMu.Unlock()
+							progressMu.Lock()
+							workerProgress[wid].Status = "failed"
+							workerProgress[wid].Error = err.Error()
+							warnings = append(warnings, failure.Error())
+							progressMu.Unlock()
+							runCancel()
 							return
 						}
 						// 通信障害・ワーカークラッシュ → 脱落扱いにして残チャンクをフェイルオーバーキューへ
@@ -661,6 +687,10 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 	var retErr error
 
 	switch {
+	case pinnedWorkerErr != nil:
+		status = domain.RunFailed
+		errText = pinnedWorkerErr.Error()
+		retErr = pinnedWorkerErr
 	case cErr != "":
 		status = domain.RunFailed
 		errText = cErr

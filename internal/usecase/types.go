@@ -43,4 +43,5 @@ type RunSummary struct {
 	SourceSnapshot string           `json:"source_snapshot"`
 	ExitCode       int              `json:"exit_code"`
 	Error          string           `json:"error,omitempty"`
+	Warnings       []string         `json:"warnings,omitempty"`
 }

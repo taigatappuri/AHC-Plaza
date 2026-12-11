@@ -206,6 +206,7 @@ func executeDistributedRun(
 		InvalidScore:  cfg.File.Score.InvalidScore,
 		ScheduleMode:  scheduleMode,
 		TimeScaling:   timeScaling,
+		PinWorkers:    request.TuningStudy != "" && scheduleMode == distributed.ScheduleModeDeterministic,
 		OnProgress:    request.OnProgress,
 	})
 	finishedAt := time.Now().UTC()
@@ -244,6 +245,7 @@ func executeDistributedRun(
 		SourceSnapshot: run.SourcePath,
 		ExitCode:       exitCode,
 		Error:          schedResult.Error,
+		Warnings:       schedResult.Warnings,
 	}
 	if err := writeJSON(filepath.Join(runDir, "result.json"), summary); err != nil {
 		return RunSummary{}, err
