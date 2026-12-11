@@ -246,7 +246,22 @@ func (s *Server) handleWorkerBenchmarkLocal(w http.ResponseWriter, r *http.Reque
 	if writeErrorIf(w, http.StatusInternalServerError, err) {
 		return
 	}
-	bench, err := distributed.RunParallelBenchmark(r.Context(), cfg.Settings.LocalThreads)
+	var input struct {
+		LocalThreads *int `json:"local_threads"`
+	}
+	if err := decodeJSON(r, &input); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	threads := cfg.Settings.LocalThreads
+	if input.LocalThreads != nil {
+		threads = *input.LocalThreads
+		if threads < 0 {
+			writeError(w, http.StatusBadRequest, errors.New("ローカル並列数は0以上にしてください"))
+			return
+		}
+	}
+	bench, err := distributed.RunParallelBenchmark(r.Context(), threads)
 	if writeErrorIf(w, http.StatusInternalServerError, err) {
 		return
 	}
@@ -254,6 +269,7 @@ func (s *Server) handleWorkerBenchmarkLocal(w http.ResponseWriter, r *http.Reque
 		if current.Settings.LocalThreads != cfg.Settings.LocalThreads {
 			return errors.New("計測中にローカルの並列数が変更されました")
 		}
+		current.SetLocalThreads(threads)
 		current.Settings.LocalBenchmarkScore = bench.Score
 		current.Settings.LocalBenchmarkAt = time.Now().UTC().Format(time.RFC3339)
 		current.RecalculateSpeedFactors()

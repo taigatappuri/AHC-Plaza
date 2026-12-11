@@ -31,7 +31,7 @@
     local_benchmark_score: 0,
     local_benchmark_at: ''
   }
-  let syncedSettings = ''
+  let syncedSettings: WorkersGlobalSettings | null = null
   let savingSettings = false
   let benchLocalRunning = false
 
@@ -74,13 +74,22 @@
   let editDraft = { name: '', url: '', token: '', threads: 0, speed_factor: 0, group: '' }
   let uninstallRemoveData = false
 
-  $: if (workersState) {
-    const serialized = JSON.stringify(workersState.settings)
-    if (serialized !== syncedSettings) {
-      syncedSettings = serialized
-      settingsDraft = { ...workersState.settings }
+  function syncSettings(next: WorkersGlobalSettings) {
+    const previous = syncedSettings
+    if (previous === next) return
+    settingsDraft = {
+      ...next,
+      // 再計測や一覧更新の途中でも、保存前の編集は保持する。
+      local_threads: previous && settingsDraft.local_threads !== previous.local_threads ? settingsDraft.local_threads : next.local_threads,
+      default_schedule_mode: previous && settingsDraft.default_schedule_mode !== previous.default_schedule_mode ? settingsDraft.default_schedule_mode : next.default_schedule_mode,
+      include_local: previous && settingsDraft.include_local !== previous.include_local ? settingsDraft.include_local : next.include_local,
+      time_scaling: previous && settingsDraft.time_scaling !== previous.time_scaling ? settingsDraft.time_scaling : next.time_scaling
     }
+    syncedSettings = next
   }
+
+  $: if (workersState) syncSettings(workersState.settings)
+  $: validLocalThreads = Number.isInteger(settingsDraft.local_threads) && settingsDraft.local_threads >= 0
 
   onMount(() => {
     void loadPeers()
@@ -132,7 +141,11 @@
     error = ''
     message = ''
     try {
-      const res = await requestJSON<{ benchmark: { score: number; threads: number; method: string } }>('/api/workers/benchmark-local', { method: 'POST' })
+      const res = await requestJSON<{ benchmark: { score: number; threads: number; method: string } }>('/api/workers/benchmark-local', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ local_threads: settingsDraft.local_threads })
+      })
       await onRefresh()
       message = `ローカル基準を計測しました（${res.benchmark.threads}並列）`
     } catch (reason) {
@@ -739,7 +752,7 @@
           <i class="bench-dot" aria-hidden="true"></i>
           {settingsDraft.local_benchmark_score > 0 ? 'ローカル基準 計測済み' : 'ローカル基準 未計測'}
         </span>
-        <button type="button" class="text-action" onclick={benchmarkLocal} disabled={benchLocalRunning}>
+        <button type="button" class="text-action" onclick={benchmarkLocal} disabled={benchLocalRunning || savingSettings || !validLocalThreads}>
           {benchLocalRunning ? '計測中…' : 'ローカル計測'}
         </button>
       </div>
@@ -756,7 +769,7 @@
       </div>
       <label>
         <span class="field-label">ローカル並列数 <small class="label-hint">0 = 自動 ({workersState?.local_cpu ?? '-'}コア)</small></span>
-        <input type="number" min="0" bind:value={settingsDraft.local_threads} />
+        <input type="number" min="0" bind:value={settingsDraft.local_threads} disabled={benchLocalRunning || savingSettings} />
       </label>
     </div>
 
@@ -771,7 +784,7 @@
           速度比で時間補正
         </label>
       </div>
-      <button type="button" class="primary-action" onclick={saveSettings} disabled={savingSettings}>
+      <button type="button" class="primary-action" onclick={saveSettings} disabled={savingSettings || benchLocalRunning || !validLocalThreads}>
         {savingSettings ? '保存中…' : '保存'}
       </button>
     </div>
