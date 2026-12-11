@@ -105,21 +105,24 @@
   </div>
 
   {#if loading && runProgress}
+    {@const isLocalOnly = runProgress.schedule_mode === 'local'}
     <div class="progress-panel">
       <div class="progress-header">
-        <strong>分散実行中: {runProgress.completed_cases} / {runProgress.total_cases} ケース</strong>
+        <strong>{isLocalOnly ? '実行中' : '分散実行中'}: {runProgress.completed_cases} / {runProgress.total_cases} ケース</strong>
         <span class="mono">{runProgress.total_cases > 0 ? Math.round((runProgress.completed_cases / runProgress.total_cases) * 100) : 0}%</span>
       </div>
       <div class="progress-track">
         <div class="progress-fill" style={`width: ${runProgress.total_cases > 0 ? (runProgress.completed_cases / runProgress.total_cases) * 100 : 0}%`}></div>
       </div>
-      <div class="progress-workers">
-        {#each runProgress.workers as w}
-          <span class="worker-chip {w.status}">
-            {w.name}: {w.completed_cases}{#if w.assigned_cases > 0}/{w.assigned_cases}{/if} ({w.status})
-          </span>
-        {/each}
-      </div>
+      {#if !isLocalOnly}
+        <div class="progress-workers">
+          {#each runProgress.workers as w}
+            <span class="worker-chip {w.status}">
+              {w.name}: {w.completed_cases}{#if w.assigned_cases > 0}/{w.assigned_cases}{/if} ({w.status})
+            </span>
+          {/each}
+        </div>
+      {/if}
     </div>
   {/if}
 </form>
