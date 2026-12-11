@@ -69,13 +69,13 @@ func (l *LocalWorker) Prepare(ctx context.Context, bundle *RunBundle, opts Worke
 		return PrepareRunResponse{}, err
 	}
 	if bundle.ProjectDir != "" {
-		if err := copyTreeLinkOrCopy(bundle.ProjectDir, l.workspaceDir); err != nil {
+		if err := copyTreeRegular(bundle.ProjectDir, l.workspaceDir); err != nil {
 			return PrepareRunResponse{}, fmt.Errorf("固定プロジェクトを展開できません: %w", err)
 		}
 	}
 	if bundle.ToolsDir != "" {
 		if info, err := os.Stat(bundle.ToolsDir); err == nil && info.IsDir() {
-			if err := copyTreeLinkOrCopy(bundle.ToolsDir, filepath.Join(l.workspaceDir, "tools")); err != nil {
+			if err := copyTreeRegular(bundle.ToolsDir, filepath.Join(l.workspaceDir, "tools")); err != nil {
 				return PrepareRunResponse{}, fmt.Errorf("toolsを展開できません: %w", err)
 			}
 		}

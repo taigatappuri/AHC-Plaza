@@ -9,8 +9,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -21,11 +23,22 @@ type WorkerCache struct {
 	Root          string
 	MaxCacheBytes int64
 	mu            sync.Mutex
+	gcMu          sync.Mutex
+	gcScheduled   bool
+	gcWG          sync.WaitGroup
+	activeTools   map[string]int
 }
+
+// 旧版では照合前に .ready が作られたので、検証済みのエントリだけを再利用する。
+const verifiedDirectoryMarker = ".verified"
 
 func NewWorkerCache(root string, maxBytes int64) (*WorkerCache, error) {
 	if root == "" {
 		return nil, errors.New("worker data directory is required")
+	}
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
 	}
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxCacheBytes
@@ -35,7 +48,20 @@ func NewWorkerCache(root string, maxBytes int64) (*WorkerCache, error) {
 			return nil, fmt.Errorf("キャッシュディレクトリを作成できません: %w", err)
 		}
 	}
-	return &WorkerCache{Root: root, MaxCacheBytes: maxBytes}, nil
+	return &WorkerCache{Root: root, MaxCacheBytes: maxBytes, activeTools: make(map[string]int)}, nil
+}
+
+// 同じデータ領域を使う常駐ワーカーと clean コマンドを排他する。
+func (c *WorkerCache) lockDataDir() (func(), error) {
+	file, err := os.OpenFile(filepath.Join(c.Root, "worker.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		file.Close()
+		return nil, fmt.Errorf("ワーカーのデータディレクトリは使用中です: %w", err)
+	}
+	return func() { _ = file.Close() }, nil
 }
 
 func (c *WorkerCache) CargoHomeDir() string {
@@ -98,24 +124,15 @@ func (c *WorkerCache) PutBlob(expectedHash string, reader io.Reader) error {
 		return err
 	}
 	cleanup = false
-	go c.EnforceLimit()
+	c.triggerEnforceLimit()
 	return nil
 }
 
-// LinkOrCopyBlob はキャッシュ上の blob を dst へハードリンク（失敗時はコピー）します。
-func (c *WorkerCache) LinkOrCopyBlob(hash, dst string) error {
+// CopyBlob は Run 内の書き換えがキャッシュや別の Run に及ばないよう実体をコピーする。
+func (c *WorkerCache) CopyBlob(hash, dst string) error {
 	src, err := c.BlobPath(hash)
 	if err != nil {
 		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	_ = os.Remove(dst)
-	if err := os.Link(src, dst); err == nil {
-		now := time.Now()
-		_ = os.Chtimes(src, now, now)
-		return nil
 	}
 	return copyFileMode(src, dst, 0o644)
 }
@@ -158,6 +175,29 @@ func (c *WorkerCache) HasTools(hash string) bool {
 	return true
 }
 
+func (c *WorkerCache) retainTools(hash string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.HasTools(hash) {
+		return false
+	}
+	c.activeTools[hash]++
+	return true
+}
+
+func (c *WorkerCache) releaseTools(hash string) {
+	if hash == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.HasTools(hash)
+	c.activeTools[hash]--
+	if c.activeTools[hash] == 0 {
+		delete(c.activeTools, hash)
+	}
+}
+
 func (c *WorkerCache) PutTools(hash string, tarGz []byte) error {
 	base, err := c.ToolsDir(hash)
 	if err != nil {
@@ -187,7 +227,7 @@ func (c *WorkerCache) PutTools(hash string, tarGz []byte) error {
 	if err := os.Rename(tmpDir, base); err != nil {
 		return err
 	}
-	go c.EnforceLimit()
+	c.triggerEnforceLimit()
 	return nil
 }
 
@@ -238,12 +278,28 @@ func (c *WorkerCache) PutProject(hash string, tarGz []byte) error {
 	if err := os.Rename(tmpDir, base); err != nil {
 		return err
 	}
-	go c.EnforceLimit()
+	c.triggerEnforceLimit()
 	return nil
 }
 
-func (c *WorkerCache) RunDir(runID string) string {
-	return filepath.Join(c.Root, "runs", runID)
+func (c *WorkerCache) triggerEnforceLimit() {
+	c.gcMu.Lock()
+	if c.gcScheduled {
+		c.gcMu.Unlock()
+		return
+	}
+	c.gcScheduled = true
+	c.gcWG.Add(1)
+	c.gcMu.Unlock()
+	go func() {
+		defer c.gcWG.Done()
+		defer func() {
+			c.gcMu.Lock()
+			c.gcScheduled = false
+			c.gcMu.Unlock()
+		}()
+		c.EnforceLimit()
+	}()
 }
 
 // TotalBytes はキャッシュ全体（blobs / tools / projects / cargo-home）の使用容量を返します。
@@ -276,6 +332,9 @@ func (c *WorkerCache) EnforceLimit() {
 			continue
 		}
 		for _, e := range entries {
+			if !validSHA256(e.Name()) || sub == "tools" && c.activeTools[e.Name()] > 0 {
+				continue
+			}
 			p := filepath.Join(parent, e.Name())
 			info, err := e.Info()
 			if err != nil {
@@ -291,10 +350,15 @@ func (c *WorkerCache) EnforceLimit() {
 		}
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].modTime.Before(items[j].modTime) })
+	// 直近5分以内にアクセスされたキャッシュは実行中の可能性があるため保護する
+	activeCutoff := time.Now().Add(-5 * time.Minute)
 	target := c.MaxCacheBytes * 80 / 100
 	for _, item := range items {
 		if total <= target {
 			break
+		}
+		if item.modTime.After(activeCutoff) {
+			continue
 		}
 		if err := os.RemoveAll(item.path); err == nil {
 			total -= item.size
@@ -304,9 +368,14 @@ func (c *WorkerCache) EnforceLimit() {
 
 // CleanAll はキャッシュと停止済みワークスペースを削除します。
 func (c *WorkerCache) CleanAll() error {
+	unlock, err := c.lockDataDir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, sub := range []string{"blobs", "tools", "projects", "runs"} {
+	for _, sub := range []string{"blobs", "tools", "projects", "runs", "cargo-home"} {
 		dir := filepath.Join(c.Root, sub)
 		if err := os.RemoveAll(dir); err != nil {
 			return err
@@ -354,8 +423,8 @@ func copyFileMode(src, dst string, mode os.FileMode) error {
 	return out.Close()
 }
 
-// copyTreeLinkOrCopy はキャッシュディレクトリをワークスペースへ高速展開します。
-func copyTreeLinkOrCopy(srcRoot, dstRoot string) error {
+// copyTreeRegular は元のファイルやキャッシュを破壊しないよう実ファイルとしてコピー展開します。
+func copyTreeRegular(srcRoot, dstRoot string, excludeTop ...string) error {
 	return filepath.WalkDir(srcRoot, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -367,21 +436,29 @@ func copyTreeLinkOrCopy(srcRoot, dstRoot string) error {
 		if rel == "." {
 			return os.MkdirAll(dstRoot, 0o755)
 		}
+		if slices.Contains(excludeTop, rel) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		info, err := d.Info()
 		if err != nil {
 			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("シンボリックリンクはコピーできません: %s", rel)
 		}
 		dst := filepath.Join(dstRoot, rel)
 		if d.IsDir() {
 			return os.MkdirAll(dst, info.Mode().Perm())
 		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("通常ファイル以外はコピーできません: %s", rel)
+		}
+		if err := copyFileMode(path, dst, info.Mode().Perm()); err != nil {
 			return err
 		}
-		_ = os.Remove(dst)
-		if err := os.Link(path, dst); err == nil {
-			return nil
-		}
-		return copyFileMode(path, dst, info.Mode().Perm())
+		return os.Chtimes(dst, info.ModTime(), info.ModTime())
 	})
 }

@@ -37,17 +37,19 @@ type WorkerServerOptions struct {
 }
 
 type workerRunSession struct {
-	mu           sync.Mutex
-	runID        string
-	workspaceDir string
-	settingPath  string
-	toolsHash    string
-	threads      int
-	timeoutMS    int
-	env          []string
-	lastUsed     time.Time
-	activeCancel context.CancelFunc
-	cancelled    bool
+	mu            sync.Mutex
+	runID         string
+	workspaceDir  string
+	settingPath   string
+	toolsHash     string
+	threads       int
+	timeoutMS     int
+	env           []string
+	lastUsed      time.Time
+	activeCancels map[string]context.CancelFunc
+	chunkIDs      map[string]bool
+	chunks        sync.WaitGroup
+	cancelled     bool
 }
 
 // WorkerServer はリモート計算資源側で常駐する HTTP ワーカーサーバーです。
@@ -64,6 +66,9 @@ type WorkerServer struct {
 	runs     map[string]*workerRunSession
 	stopGC   chan struct{}
 	stopOnce sync.Once
+	closing  bool
+	wg       sync.WaitGroup
+	unlock   func()
 }
 
 func NewWorkerServer(opts WorkerServerOptions) (*WorkerServer, error) {
@@ -74,11 +79,26 @@ func NewWorkerServer(opts WorkerServerOptions) (*WorkerServer, error) {
 	if err != nil {
 		return nil, err
 	}
+	unlock, err := cache.lockDataDir()
+	if err != nil {
+		return nil, err
+	}
+	// 排他取得後に、前回の異常終了で残った一時ワークスペースだけを回収する。
+	runsDir := filepath.Join(cache.Root, "runs")
+	if err := os.RemoveAll(runsDir); err != nil {
+		unlock()
+		return nil, err
+	}
+	if err := os.MkdirAll(runsDir, 0o755); err != nil {
+		unlock()
+		return nil, err
+	}
 	token := strings.TrimSpace(opts.Token)
-	tokenPath := filepath.Join(opts.DataDir, "token")
+	tokenPath := filepath.Join(cache.Root, "token")
 	if token == "" {
 		loaded, err := loadOrCreateWorkerToken(tokenPath)
 		if err != nil {
+			unlock()
 			return nil, err
 		}
 		token = loaded
@@ -89,6 +109,7 @@ func NewWorkerServer(opts WorkerServerOptions) (*WorkerServer, error) {
 	if opts.CaseRunner == "" {
 		exe, err := os.Executable()
 		if err != nil {
+			unlock()
 			return nil, fmt.Errorf("実行バイナリを特定できません: %w", err)
 		}
 		opts.CaseRunner = exe
@@ -112,8 +133,9 @@ func NewWorkerServer(opts WorkerServerOptions) (*WorkerServer, error) {
 		Version:        opts.Version,
 		runs:           make(map[string]*workerRunSession),
 		stopGC:         make(chan struct{}),
+		unlock:         unlock,
 	}
-	go s.runGCLoop()
+	s.wg.Go(s.runGCLoop)
 	return s, nil
 }
 
@@ -138,19 +160,29 @@ func loadOrCreateWorkerToken(path string) (string, error) {
 
 func (s *WorkerServer) Close() {
 	s.stopOnce.Do(func() {
+		s.mu.Lock()
+		s.closing = true
 		close(s.stopGC)
+		sessions := s.runs
+		s.runs = make(map[string]*workerRunSession)
+		s.mu.Unlock()
+		for _, sess := range sessions {
+			sess.cancel()
+		}
+		s.wg.Wait()
+		for _, sess := range sessions {
+			s.removeSession(sess)
+		}
+		s.Cache.gcWG.Wait()
+		s.unlock()
 	})
-	s.mu.Lock()
-	sessions := make([]*workerRunSession, 0, len(s.runs))
-	for _, sess := range s.runs {
-		sessions = append(sessions, sess)
-	}
-	s.runs = make(map[string]*workerRunSession)
-	s.mu.Unlock()
-	for _, sess := range sessions {
-		sess.cancel()
-		_ = os.RemoveAll(sess.workspaceDir)
-	}
+}
+
+func (s *WorkerServer) removeSession(sess *workerRunSession) {
+	sess.cancel()
+	sess.chunks.Wait()
+	_ = os.RemoveAll(sess.workspaceDir)
+	s.Cache.releaseTools(sess.toolsHash)
 }
 
 func (s *WorkerServer) runGCLoop() {
@@ -162,6 +194,7 @@ func (s *WorkerServer) runGCLoop() {
 			return
 		case <-ticker.C:
 			s.gcExpiredRuns(defaultRunTTL)
+			s.Cache.EnforceLimit()
 		}
 	}
 }
@@ -172,7 +205,7 @@ func (s *WorkerServer) gcExpiredRuns(ttl time.Duration) {
 	var expired []*workerRunSession
 	for id, sess := range s.runs {
 		sess.mu.Lock()
-		idle := sess.activeCancel == nil && sess.lastUsed.Before(cutoff)
+		idle := len(sess.activeCancels) == 0 && sess.lastUsed.Before(cutoff)
 		sess.mu.Unlock()
 		if idle {
 			expired = append(expired, sess)
@@ -181,7 +214,7 @@ func (s *WorkerServer) gcExpiredRuns(ttl time.Duration) {
 	}
 	s.mu.Unlock()
 	for _, sess := range expired {
-		_ = os.RemoveAll(sess.workspaceDir)
+		s.removeSession(sess)
 	}
 }
 
@@ -209,6 +242,15 @@ func (s *WorkerServer) auth(next http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 		}
+		s.mu.Lock()
+		if s.closing {
+			s.mu.Unlock()
+			writeWorkerJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "ワーカーを終了中です"})
+			return
+		}
+		s.wg.Add(1)
+		s.mu.Unlock()
+		defer s.wg.Done()
 		next(w, r)
 	}
 }
@@ -354,7 +396,7 @@ var safeIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 func (s *WorkerServer) handleRunPost(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/runs/")
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
-	if len(parts) != 2 || !safeIDPattern.MatchString(parts[0]) {
+	if len(parts) != 2 || !validRunID(parts[0]) {
 		writeWorkerJSON(w, http.StatusNotFound, map[string]string{"error": "エンドポイントが見つかりません"})
 		return
 	}
@@ -395,12 +437,26 @@ func (s *WorkerServer) handleRunPrepare(w http.ResponseWriter, r *http.Request, 
 		settingName = "pahcer_config.toml"
 	}
 
-	wsDir := s.Cache.RunDir(runID)
-	_ = os.RemoveAll(wsDir)
-	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+	s.mu.Lock()
+	_, exists := s.runs[runID]
+	s.mu.Unlock()
+	if exists {
+		writeWorkerJSON(w, http.StatusConflict, map[string]string{"error": "同じIDのRunがすでに準備されています"})
+		return
+	}
+	wsDir, err := os.MkdirTemp(filepath.Join(s.Cache.Root, "runs"), "run-")
+	if err != nil {
 		writeWorkerJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	var retainedHash string
+	registered := false
+	defer func() {
+		if !registered {
+			_ = os.RemoveAll(wsDir)
+			s.Cache.releaseTools(retainedHash)
+		}
+	}()
 
 	if req.ProjectHash != "" {
 		if !s.Cache.HasProject(req.ProjectHash) {
@@ -412,22 +468,33 @@ func (s *WorkerServer) handleRunPrepare(w http.ResponseWriter, r *http.Request, 
 			writeWorkerJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		if err := copyTreeLinkOrCopy(filepath.Join(projBase, "src"), wsDir); err != nil {
+		if err := copyTreeRegular(filepath.Join(projBase, "src"), wsDir); err != nil {
 			writeWorkerJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
 	}
 	if req.ToolsHash != "" {
-		if !s.Cache.HasTools(req.ToolsHash) {
+		if !s.Cache.retainTools(req.ToolsHash) {
 			writeWorkerJSON(w, http.StatusBadRequest, map[string]string{"error": "toolsキャッシュが未転送です"})
 			return
 		}
+		retainedHash = req.ToolsHash
 		toolsSrc, err := s.Cache.ToolsSrcDir(req.ToolsHash)
 		if err != nil {
 			writeWorkerJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		if err := copyTreeLinkOrCopy(toolsSrc, filepath.Join(wsDir, "tools")); err != nil {
+		if err := copyTreeRegular(toolsSrc, filepath.Join(wsDir, "tools")); err != nil {
+			writeWorkerJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		targetDir, _ := s.Cache.ToolsTargetDir(req.ToolsHash)
+		wsTarget := filepath.Join(wsDir, "tools", "target")
+		if err := os.RemoveAll(wsTarget); err != nil {
+			writeWorkerJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := os.Symlink(targetDir, wsTarget); err != nil {
 			writeWorkerJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
@@ -439,12 +506,7 @@ func (s *WorkerServer) handleRunPrepare(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 	// ソースファイルはコンパイル対象なのでコピー（ハードリンクで元キャッシュを変えない）
-	srcBlob, err := s.Cache.BlobPath(req.SourceHash)
-	if err != nil {
-		writeWorkerJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	if err := copyFileMode(srcBlob, filepath.Join(wsDir, cleanedTarget), 0o644); err != nil {
+	if err := s.Cache.CopyBlob(req.SourceHash, filepath.Join(wsDir, cleanedTarget)); err != nil {
 		writeWorkerJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -454,7 +516,7 @@ func (s *WorkerServer) handleRunPrepare(w http.ResponseWriter, r *http.Request, 
 			writeWorkerJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("不正な入力ファイル名です: %q", fileName)})
 			return
 		}
-		if err := s.Cache.LinkOrCopyBlob(blobHash, filepath.Join(wsDir, "tools", "in", base)); err != nil {
+		if err := s.Cache.CopyBlob(blobHash, filepath.Join(wsDir, "tools", "in", base)); err != nil {
 			writeWorkerJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("入力ケースを展開できません (%s): %v", base, err)})
 			return
 		}
@@ -474,20 +536,30 @@ func (s *WorkerServer) handleRunPrepare(w http.ResponseWriter, r *http.Request, 
 		timeoutMS = 2000
 	}
 	sess := &workerRunSession{
-		runID:        runID,
-		workspaceDir: wsDir,
-		settingPath:  settingPath,
-		toolsHash:    req.ToolsHash,
-		threads:      threads,
-		timeoutMS:    timeoutMS,
-		env:          append([]string(nil), req.Env...),
-		lastUsed:     time.Now(),
+		runID:         runID,
+		workspaceDir:  wsDir,
+		settingPath:   settingPath,
+		toolsHash:     req.ToolsHash,
+		threads:       threads,
+		timeoutMS:     timeoutMS,
+		env:           append([]string(nil), req.Env...),
+		lastUsed:      time.Now(),
+		activeCancels: make(map[string]context.CancelFunc),
+		chunkIDs:      make(map[string]bool),
 	}
 	s.mu.Lock()
-	if prev, ok := s.runs[runID]; ok {
-		prev.cancel()
+	if s.closing || r.Context().Err() != nil {
+		s.mu.Unlock()
+		writeWorkerJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "準備が中断されました"})
+		return
+	}
+	if _, exists := s.runs[runID]; exists {
+		s.mu.Unlock()
+		writeWorkerJSON(w, http.StatusConflict, map[string]string{"error": "同じIDのRunがすでに準備されています"})
+		return
 	}
 	s.runs[runID] = sess
+	registered = true
 	s.mu.Unlock()
 
 	gxxVer, _ := probeCommandVersion("g++", "--version")
@@ -528,8 +600,15 @@ func (s *WorkerServer) handleRunChunk(w http.ResponseWriter, r *http.Request, ru
 		writeWorkerJSON(w, http.StatusOK, RunChunkResponse{ChunkID: req.ChunkID, Status: "cancelled"})
 		return
 	}
+	if sess.chunkIDs[req.ChunkID] {
+		sess.mu.Unlock()
+		writeWorkerJSON(w, http.StatusConflict, map[string]string{"error": "同じチャンクIDがすでに使用されています"})
+		return
+	}
 	chunkCtx, cancel := context.WithCancel(r.Context())
-	sess.activeCancel = cancel
+	sess.chunks.Add(1)
+	sess.chunkIDs[req.ChunkID] = true
+	sess.activeCancels[req.ChunkID] = cancel
 	sess.lastUsed = time.Now()
 	threads := req.Threads
 	if threads <= 0 {
@@ -548,9 +627,10 @@ func (s *WorkerServer) handleRunChunk(w http.ResponseWriter, r *http.Request, ru
 	defer func() {
 		cancel()
 		sess.mu.Lock()
-		sess.activeCancel = nil
+		delete(sess.activeCancels, req.ChunkID)
 		sess.lastUsed = time.Now()
 		sess.mu.Unlock()
+		sess.chunks.Done()
 	}()
 
 	outDirRel := "pahcer_chunk_" + req.ChunkID
@@ -685,7 +765,7 @@ func (s *WorkerServer) handleRunCancel(w http.ResponseWriter, r *http.Request, r
 
 func (s *WorkerServer) handleRunDelete(w http.ResponseWriter, r *http.Request) {
 	runID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/v1/runs/"), "/")
-	if !safeIDPattern.MatchString(runID) {
+	if !validRunID(runID) {
 		writeWorkerJSON(w, http.StatusBadRequest, map[string]string{"error": "runIDが不正です"})
 		return
 	}
@@ -695,19 +775,24 @@ func (s *WorkerServer) handleRunDelete(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	if ok {
 		sess.cancel()
-		go func(dir string) {
-			_ = os.RemoveAll(dir)
-		}(sess.workspaceDir)
+		s.wg.Go(func() { s.removeSession(sess) })
 	}
 	writeWorkerJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func validRunID(id string) bool {
+	return safeIDPattern.MatchString(id) && id != "." && id != ".."
 }
 
 func (sess *workerRunSession) cancel() {
 	sess.mu.Lock()
 	sess.cancelled = true
-	fn := sess.activeCancel
+	cancels := make([]context.CancelFunc, 0, len(sess.activeCancels))
+	for _, fn := range sess.activeCancels {
+		cancels = append(cancels, fn)
+	}
 	sess.mu.Unlock()
-	if fn != nil {
+	for _, fn := range cancels {
 		fn()
 	}
 }

@@ -439,3 +439,36 @@ func TestSSHOptionInjectionRejectedAndVolumeIsolated(t *testing.T) {
 		t.Fatalf("expected isolated volume name custom-worker-data, got %s", got)
 	}
 }
+
+func TestLocalWorkerDoesNotMutateOriginalTools(t *testing.T) {
+	dir := t.TempDir()
+	toolsDir := filepath.Join(dir, "tools")
+	_ = os.MkdirAll(toolsDir, 0o755)
+	lockPath := filepath.Join(toolsDir, "Cargo.lock")
+	_ = os.WriteFile(lockPath, []byte("original"), 0o644)
+	srcPath := filepath.Join(dir, "main.cpp")
+	_ = os.WriteFile(srcPath, []byte("int main(){}\n"), 0o644)
+
+	runDir := filepath.Join(dir, "run")
+	lw := NewLocalWorker(runDir, "pahcer", "/bin/true", 2)
+	bundle := &RunBundle{
+		RunID:        "r1",
+		SourceTarget: "main.cpp",
+		SourcePath:   srcPath,
+		ToolsDir:     toolsDir,
+		SettingTOML:  "[test]\n",
+		SettingName:  "pahcer_config.toml",
+	}
+	if _, err := lw.Prepare(context.Background(), bundle, BuildWorkerRunOptions(lw, 2000, false)); err != nil {
+		t.Fatalf("Prepare failed: %v", err)
+	}
+	// ワークスペース側を書き換えても元の tools/Cargo.lock が不変であること
+	wsLock := filepath.Join(runDir, "workspace", "tools", "Cargo.lock")
+	if err := os.WriteFile(wsLock, []byte("mutated"), 0o644); err != nil {
+		t.Fatalf("write wsLock: %v", err)
+	}
+	orig, _ := os.ReadFile(lockPath)
+	if string(orig) != "original" {
+		t.Fatalf("original tools file was mutated via hardlink: got %q", string(orig))
+	}
+}
