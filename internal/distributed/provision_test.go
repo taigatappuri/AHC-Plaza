@@ -9,7 +9,10 @@ import (
 	"testing"
 )
 
-type countingCredentials struct{ prompts int }
+type countingCredentials struct {
+	prompts       int
+	sudoPasswords []string
+}
 
 func (c *countingCredentials) RequestSSHPassword(context.Context, string) (string, error) {
 	c.prompts++
@@ -17,7 +20,12 @@ func (c *countingCredentials) RequestSSHPassword(context.Context, string) (strin
 }
 
 func (c *countingCredentials) RequestSudoPassword(context.Context, string) (string, error) {
-	panic("予期しない sudo の問い合わせ")
+	if len(c.sudoPasswords) == 0 {
+		panic("予期しない sudo の問い合わせ")
+	}
+	password := c.sudoPasswords[0]
+	c.sudoPasswords = c.sudoPasswords[1:]
+	return password, nil
 }
 
 func installTestCommand(t *testing.T, name, script string) {
@@ -41,6 +49,35 @@ exit 1`)
 	_, stderr, err := sess.run(t.Context(), "start", nil)
 	if err == nil || !strings.Contains(stderr, "starting the worker") || creds.prompts != 1 {
 		t.Fatalf("プロンプト回数 %d、リモートのエラー %q (%v)", creds.prompts, stderr, err)
+	}
+}
+
+func TestSudoPromptsOnLocalizedHost(t *testing.T) {
+	installTestCommand(t, "ssh", `for cmd do :; done
+unset LC_ALL
+exec /bin/sh -c "$cmd"`)
+	installTestCommand(t, "sudo", `
+if [ "$1" = -n ]; then
+  if [ "$LC_ALL" = C ]; then echo 'sudo: a password is required' >&2; else echo 'sudo: パスワードが必要です' >&2; fi
+  exit 1
+fi
+read -r password
+if [ "$password" != test ]; then
+  if [ "$LC_ALL" = C ]; then echo 'sudo: 1 incorrect password attempt' >&2; else echo 'sudo: パスワードが違います' >&2; fi
+  exit 1
+fi
+shift 3
+exec "$@"`)
+	creds := &countingCredentials{sudoPasswords: []string{"wrong", "test"}}
+	sess := sshSession{target: "fixture", creds: creds}
+	for range 2 {
+		stdout, stderr, err := sess.runSudo(t.Context(), "printf ok")
+		if err != nil || stdout != "ok" {
+			t.Fatalf("sudo の実行結果 %q、標準エラー %q (%v)", stdout, stderr, err)
+		}
+	}
+	if len(creds.sudoPasswords) != 0 || creds.prompts != 0 {
+		t.Fatal("sudo の認証だけで初回入力と再入力を求める必要があります")
 	}
 }
 

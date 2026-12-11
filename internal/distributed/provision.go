@@ -238,7 +238,8 @@ func (s *sshSession) runOnce(ctx context.Context, remoteCmd string, stdin io.Rea
 
 // runSudo は sudo 経由でリモートコマンドを実行します（必要なら sudo パスワードを要求）。
 func (s *sshSession) runSudo(ctx context.Context, cmdBody string) (string, string, error) {
-	remote := "sudo -S -p '' sh -c " + shellQuote(cmdBody)
+	// sudo の認証エラーを接続先の表示言語によらず判定する。
+	remote := "LC_ALL=C sudo -S -p '' sh -c " + shellQuote(cmdBody)
 	if s.sudoPass != "" {
 		stdout, stderr, err := s.runOnce(ctx, remote, strings.NewReader(s.sudoPass+"\n"), s.sshPassword == "")
 		if err == nil || !isSudoPasswordError(stderr) {
@@ -246,7 +247,7 @@ func (s *sshSession) runSudo(ctx context.Context, cmdBody string) (string, strin
 		}
 		s.sudoPass = ""
 	} else {
-		stdout, stderr, err := s.run(ctx, "sudo -n sh -c "+shellQuote(cmdBody), nil)
+		stdout, stderr, err := s.run(ctx, "LC_ALL=C sudo -n sh -c "+shellQuote(cmdBody), nil)
 		if err == nil || !isSudoPasswordError(stderr) || s.creds == nil {
 			return stdout, stderr, err
 		}
