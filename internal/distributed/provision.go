@@ -18,8 +18,8 @@ import (
 )
 
 const (
-	AskpassEnvMode = "AHC_PLAZA_ASKPASS_MODE"
-	AskpassEnvFile = "AHC_PLAZA_ASKPASS_FILE"
+	AskpassEnvMode   = "AHC_PLAZA_ASKPASS_MODE"
+	AskpassEnvSocket = "AHC_PLAZA_ASKPASS_SOCKET"
 
 	DefaultWorkerPort      = 9090
 	DefaultContainerName   = "ahc-plaza-worker"
@@ -33,16 +33,14 @@ func HandleAskpassIfInvoked() bool {
 	if os.Getenv(AskpassEnvMode) != "1" {
 		return false
 	}
-	path := os.Getenv(AskpassEnvFile)
-	if path == "" {
-		os.Exit(1)
-	}
-	content, err := os.ReadFile(path)
+	conn, err := net.DialTimeout("unix", os.Getenv(AskpassEnvSocket), 5*time.Second)
 	if err != nil {
 		os.Exit(1)
 	}
-	_, _ = os.Stdout.Write(content)
-	os.Exit(0)
+	defer conn.Close()
+	if _, err := io.Copy(os.Stdout, conn); err != nil {
+		os.Exit(1)
+	}
 	return true
 }
 
@@ -140,7 +138,7 @@ func (s *sshSession) resolvePublicHost() string {
 		host = host[idx+1:]
 	}
 	args := append([]string{"-G"}, s.baseArgs(true)...)
-	args = append(args, s.target)
+	args = append(args, "--", s.target)
 	out, err := exec.Command("ssh", args...).Output()
 	if err == nil {
 		for _, line := range strings.Split(string(out), "\n") {
@@ -161,48 +159,70 @@ func (s *sshSession) run(ctx context.Context, remoteCmd string, stdin io.Reader)
 	if err == nil {
 		return stdout, stderr, nil
 	}
-	if !isSSHAuthError(stderr) || s.creds == nil {
+	if ctx.Err() != nil || !isSSHAuthError(err, stderr) || s.creds == nil || stdin != nil {
 		return stdout, stderr, err
 	}
-	// stdin が消費されている場合は再試行不可なので呼び出し側が先に認証を確立する想定
-	if stdin != nil {
-		return stdout, stderr, err
+	for attempt := 0; attempt < 3; attempt++ {
+		prompt := fmt.Sprintf("SSH パスワード（または鍵パスフレーズ）を入力してください (%s)", s.target)
+		if attempt > 0 {
+			prompt = fmt.Sprintf("認証に失敗しました。SSH パスワードを再入力してください (%s)", s.target)
+		}
+		pw, credErr := s.creds.RequestSSHPassword(ctx, prompt)
+		if credErr != nil {
+			return stdout, stderr, credErr
+		}
+		s.sshPassword = pw
+		stdout, stderr, err = s.runOnce(ctx, remoteCmd, nil, false)
+		if err == nil {
+			return stdout, stderr, nil
+		}
+		if ctx.Err() != nil || !isSSHAuthError(err, stderr) {
+			return stdout, stderr, err
+		}
+		s.sshPassword = ""
 	}
-	prompt := fmt.Sprintf("SSH パスワード（または鍵パスフレーズ）を入力してください (%s)", s.target)
-	pw, credErr := s.creds.RequestSSHPassword(ctx, prompt)
-	if credErr != nil {
-		return stdout, stderr, credErr
-	}
-	s.sshPassword = pw
-	return s.runOnce(ctx, remoteCmd, nil, false)
+	return stdout, stderr, err
 }
 
 func (s *sshSession) runOnce(ctx context.Context, remoteCmd string, stdin io.Reader, batchMode bool) (string, string, error) {
 	args := s.baseArgs(batchMode)
-	args = append(args, s.target, remoteCmd)
+	args = append(args, "--", s.target, remoteCmd)
 	cmd := exec.CommandContext(ctx, "ssh", args...)
 	cmd.Stdin = stdin
 
-	var tmpDir string
 	if !batchMode && s.sshPassword != "" {
-		var err error
-		tmpDir, err = os.MkdirTemp("", "ahc-askpass-*")
+		tmpDir, err := os.MkdirTemp("", "ahc-askpass-*")
 		if err != nil {
 			return "", "", err
 		}
 		defer os.RemoveAll(tmpDir)
-		_ = os.Chmod(tmpDir, 0o700)
-		pwFile := filepath.Join(tmpDir, "secret")
-		if err := os.WriteFile(pwFile, []byte(s.sshPassword), 0o600); err != nil {
+		// パスワードは 0700 の一時ディレクトリ内のソケットで askpass に直接渡す。
+		socket := filepath.Join(tmpDir, "askpass.sock")
+		listener, err := net.Listen("unix", socket)
+		if err != nil {
 			return "", "", err
 		}
-		env := filterEnv(os.Environ(), "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "DISPLAY", AskpassEnvMode, AskpassEnvFile)
+		done := make(chan struct{})
+		go func(password string) {
+			defer close(done)
+			for {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				_, _ = io.WriteString(conn, password)
+				_ = conn.Close()
+			}
+		}(s.sshPassword)
+		defer func() { listener.Close(); <-done }()
+		env := filterEnv(os.Environ(), "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "DISPLAY", AskpassEnvMode, AskpassEnvSocket)
 		env = append(env,
 			"DISPLAY=none",
 			"SSH_ASKPASS="+s.selfBinary,
 			"SSH_ASKPASS_REQUIRE=force",
 			AskpassEnvMode+"=1",
-			AskpassEnvFile+"="+pwFile,
+			AskpassEnvSocket+"="+socket,
 		)
 		cmd.Env = env
 	}
@@ -216,23 +236,41 @@ func (s *sshSession) runOnce(ctx context.Context, remoteCmd string, stdin io.Rea
 
 // runSudo は sudo 経由でリモートコマンドを実行します（必要なら sudo パスワードを要求）。
 func (s *sshSession) runSudo(ctx context.Context, cmdBody string) (string, string, error) {
-	if s.sudoPass == "" {
-		stdout, stderr, err := s.run(ctx, "sudo -n sh -c "+shellQuote(cmdBody), nil)
-		if err == nil {
-			return stdout, stderr, nil
-		}
-		if !isSudoPasswordError(stderr) || s.creds == nil {
+	remote := "sudo -S -p '' sh -c " + shellQuote(cmdBody)
+	if s.sudoPass != "" {
+		stdout, stderr, err := s.runOnce(ctx, remote, strings.NewReader(s.sudoPass+"\n"), s.sshPassword == "")
+		if err == nil || !isSudoPasswordError(stderr) {
 			return stdout, stderr, err
 		}
-		pw, credErr := s.creds.RequestSudoPassword(ctx, fmt.Sprintf("リモート側 (%s) の sudo パスワードを入力してください", s.target))
+		s.sudoPass = ""
+	} else {
+		stdout, stderr, err := s.run(ctx, "sudo -n sh -c "+shellQuote(cmdBody), nil)
+		if err == nil || !isSudoPasswordError(stderr) || s.creds == nil {
+			return stdout, stderr, err
+		}
+	}
+	var stdout, stderr string
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		prompt := fmt.Sprintf("リモート側 (%s) の sudo パスワードを入力してください", s.target)
+		if attempt > 0 {
+			prompt = fmt.Sprintf("sudo パスワードが正しくありません。再入力してください (%s)", s.target)
+		}
+		pw, credErr := s.creds.RequestSudoPassword(ctx, prompt)
 		if credErr != nil {
 			return stdout, stderr, credErr
 		}
 		s.sudoPass = pw
+		stdout, stderr, err = s.runOnce(ctx, remote, strings.NewReader(s.sudoPass+"\n"), s.sshPassword == "")
+		if err == nil {
+			return stdout, stderr, nil
+		}
+		if !isSudoPasswordError(stderr) {
+			return stdout, stderr, err
+		}
+		s.sudoPass = ""
 	}
-	// パスワードは stdin で sudo -S -p '' に渡す（コマンドライン・ps に出ない）
-	remote := "sudo -S -p '' sh -c " + shellQuote(cmdBody)
-	return s.runOnce(ctx, remote, strings.NewReader(s.sudoPass+"\n"), s.sshPassword == "")
+	return stdout, stderr, err
 }
 
 func (s *sshSession) uploadFile(ctx context.Context, localPath, remotePath string, mode string) error {
@@ -262,7 +300,11 @@ func (s *sshSession) uploadBytes(ctx context.Context, data []byte, remotePath, m
 	return nil
 }
 
-func isSSHAuthError(stderr string) bool {
+func isSSHAuthError(err error, stderr string) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 255 {
+		return false
+	}
 	low := strings.ToLower(stderr)
 	return strings.Contains(low, "permission denied") ||
 		strings.Contains(low, "authentication failed") ||
