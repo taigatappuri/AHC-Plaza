@@ -31,14 +31,19 @@ var ErrSourceChanged = errors.New("ソースが変更されています。再検
 const caseExecCompatibilityVersion = 1
 
 type StartRequest struct {
-	Solver     string             `json:"solver"`
-	InputDir   string             `json:"input_dir"`
-	SourceHash string             `json:"source_hash"`
-	Parameters []params.Parameter `json:"parameters"`
-	Trials     int                `json:"trials"`
-	Threads    int                `json:"threads"`
-	TimeoutMS  int                `json:"timeout_ms"`
-	Seed       int                `json:"seed"`
+	Solver       string             `json:"solver"`
+	InputDir     string             `json:"input_dir"`
+	SourceHash   string             `json:"source_hash"`
+	Parameters   []params.Parameter `json:"parameters"`
+	Trials       int                `json:"trials"`
+	Threads      int                `json:"threads"`
+	TimeoutMS    int                `json:"timeout_ms"`
+	Seed         int                `json:"seed"`
+	Distributed  bool               `json:"distributed,omitempty"`
+	IncludeLocal *bool              `json:"include_local,omitempty"`
+	WorkerIDs    []string           `json:"worker_ids,omitempty"`
+	ScheduleMode string             `json:"schedule_mode,omitempty"`
+	TimeScaling  *bool              `json:"time_scaling,omitempty"`
 }
 type Manifest struct {
 	Python           string              `json:"python"`
@@ -720,7 +725,21 @@ func (m *Manager) evaluate(ctx context.Context, s domain.TuningStudy, v Manifest
 	if e != nil {
 		return 0, e
 	}
-	summary, e := usecase.ExecuteRunWithStore(ctx, usecase.RunRequest{RunID: runID, ConfigPath: m.ConfigPath, Solver: relative, Prepared: &v.Prepared, Threads: v.Request.Threads, TimeoutMilliseconds: v.Request.TimeoutMS, TuningStudy: s.ID, Comment: "Tuning " + s.ID}, m.Store)
+	summary, e := usecase.ExecuteRunWithStore(ctx, usecase.RunRequest{
+		RunID:               runID,
+		ConfigPath:          m.ConfigPath,
+		Solver:              relative,
+		Prepared:            &v.Prepared,
+		Threads:             v.Request.Threads,
+		TimeoutMilliseconds: v.Request.TimeoutMS,
+		TuningStudy:         s.ID,
+		Comment:             "Tuning " + s.ID,
+		Distributed:         v.Request.Distributed,
+		IncludeLocal:        v.Request.IncludeLocal,
+		WorkerIDs:           v.Request.WorkerIDs,
+		ScheduleMode:        v.Request.ScheduleMode,
+		TimeScaling:         v.Request.TimeScaling,
+	}, m.Store)
 	if e != nil {
 		if summary.RunID != "" && summary.ExitCode >= 0 && (summary.Status == domain.RunFailed || summary.Status == domain.RunCancelled) {
 			return 0, &CandidateError{e}

@@ -10,6 +10,7 @@
   export let onCompare: (a: string, b: string) => void = () => {}
 
   let solver = '', inputDir = '', trials = 100, threads = 0, timeoutMS = 0, seed = 42
+  let distributed = false, includeLocal = true, timeScaling = false
   let scan: TuneScan | null = null, parameters: TuneParameter[] = [], environment: TuneEnvironment | null = null
   let studies: TuneStudy[] = [], detail: TuneDetail | null = null, rows: TuneTrial[] = [], history: TuneTrial[] = []
   let message = '', busy = false, page = 0, additional = 0
@@ -54,7 +55,7 @@
   async function detect() { await action(async () => { const response = await post<{ scan: TuneScan; profile: TuneParameter[] | null; previous_profile: { parameters: TuneParameter[] } | null }>('scan', { solver }); scan = response.scan; previousParameters=response.previous_profile?.parameters ?? []; parameters = structuredClone(response.profile ?? scan.parameters); message = response.profile ? 'このソースと一致する保存プロファイルを適用しました。' : 'コメントから検出しました。探索範囲を確認してください。' }) }
   async function setup() { await action(async () => { environment = await post<TuneEnvironment>('environment/setup'); message = '専用環境の準備ができました。' }) }
   async function saveProfile() { await action(async () => { parameters = await requestJSON<TuneParameter[]>('/api/tuning/profiles', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ solver, hash: scan?.hash, parameters }) }); message = 'このソース用の探索設定を保存しました。' }) }
-  async function start() { await action(async () => { const s = await post<TuneStudy>('studies', { solver, input_dir: inputDir, source_hash: scan?.hash, parameters, trials, threads, timeout_ms: timeoutMS, seed }); await loadStudies(); await selectStudy(s.id) }) }
+  async function start() { await action(async () => { const s = await post<TuneStudy>('studies', { solver, input_dir: inputDir, source_hash: scan?.hash, parameters, trials, threads, timeout_ms: timeoutMS, seed, distributed, include_local: includeLocal, time_scaling: timeScaling }); await loadStudies(); await selectStudy(s.id) }) }
   async function refresh(id: string) {
     if (refreshing || destroyed) return; refreshing = true
     try {
@@ -123,7 +124,7 @@
       <details><summary>検出したソース</summary><pre>{#each scan.source.split('\n') as line, i}<span id={`tune-source-${i + 1}`} class:annotated={parameters.some(p => p.line === i + 1)}>{i + 1}  {line}{'\n'}</span>{/each}</pre></details>
     {/if}
     <div class="fields"><label>試行回数<input type="number" min="1" max="10000" bind:value={trials} /></label><p>目的：{objective === 'min' ? '最小化' : '最大化'}</p></div>
-    <details><summary>詳細設定</summary><div class="fields"><label>ケース並列数（0＝自動）<input type="number" min="0" max="256" bind:value={threads} /></label><label>タイムアウト(ミリ秒)（0＝設定値）<input type="number" min="0" bind:value={timeoutMS} /></label><label>Optuna seed<input type="number" min="0" bind:value={seed} /></label></div></details>
+    <details><summary>詳細設定</summary><div class="fields"><label>ケース並列数（0＝自動）<input type="number" min="0" max="256" bind:value={threads} /></label><label>タイムアウト(ミリ秒)（0＝設定値）<input type="number" min="0" bind:value={timeoutMS} /></label><label>Optuna seed<input type="number" min="0" bind:value={seed} /></label></div><div class="fields"><label class="inline-check"><input type="checkbox" bind:checked={distributed} /> 登録済みの計算資源で分散実行する</label>{#if distributed}<label class="inline-check"><input type="checkbox" bind:checked={includeLocal} /> ローカルも参加させる</label><label class="inline-check"><input type="checkbox" bind:checked={timeScaling} /> 時間スケーリング（速度比補正）</label>{/if}</div></details>
     <button class="primary" disabled={busy || active || incomplete || !environment?.available || !inputDir || !trials || caseCount === 0} onclick={start}>{busy ? '準備中…' : 'チューニングを開始'}</button>
   </section>
 
@@ -158,6 +159,7 @@
   input:not([type=checkbox]), select { padding: 8px; border: 1px solid var(--rule); background: var(--paper); color: var(--graphite); min-width: 0; width: 100%; box-sizing: border-box; }
   .fields, .actions, .heading { display: flex; flex-wrap: wrap; gap: 14px; align-items: end; margin: 16px 0; }
   .fields label { flex: 1 1 200px; } .heading { justify-content: space-between; align-items: center; }
+  .inline-check { display: flex !important; align-items: center; gap: 8px; flex: 0 1 auto !important; }
   button { padding: 8px 12px; border: 1px solid var(--rule); background: var(--paper-shade); color: var(--graphite); font-size: 12px; }
   input[type=checkbox] { width: 16px; height: 16px; min-height: 16px; padding: 0; margin: 0; }
   button:disabled { opacity: .5; } .primary { background: var(--graphite); color: var(--paper); padding: 11px 20px; }
