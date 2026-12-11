@@ -133,6 +133,8 @@ export type FeatureCondition = {
   value: number
 }
 
+export type DraftCondition = Omit<FeatureCondition, 'value'> & { id: number; value?: number }
+
 export type ComparisonFilter = {
   active: boolean
   conditions: FeatureCondition[]
@@ -154,6 +156,8 @@ export type ComparisonWorkerSummary = {
 }
 
 export type Comparison = {
+  run_a: string
+  run_b: string
   case_count: number
   mean_a: number
   mean_b: number

@@ -11,7 +11,7 @@
   import WorkersPanel from './components/WorkersPanel.svelte'
   import { errorMessage, requestJSON, requestText } from './lib/api'
   import { shortId, statusLabel } from './lib/formatters'
-  import type { CaseResult, Comparison, ConfigData, InputGenerateRequest, InputGenerateResult, InputGenerator, InputFeatureDefinition, Run, RunProgress, RunStatistics, Tab, TabDefinition, FeatureCondition, FeatureData, WorkersState } from './lib/types'
+  import type { CaseResult, Comparison, ConfigData, DraftCondition, InputGenerateRequest, InputGenerateResult, InputGenerator, InputFeatureDefinition, Run, RunProgress, RunStatistics, Tab, TabDefinition, FeatureCondition, FeatureData, WorkersState } from './lib/types'
 
   type RunDetailResponse = {
     cases: CaseResult[]
@@ -47,7 +47,8 @@
   let configData: ConfigData | null = null
   let analysisFeatures: InputFeatureDefinition[] = []
   let comparison: Comparison | null = null
-  let comparing = false
+  let comparisonRequest: AbortController | null = null
+  let compareConditions: DraftCondition[] = []
   let message = ''
   let loading = false
   let solver = 'solver/main.cpp'
@@ -68,6 +69,7 @@
   let comment = ''
   let compareA = ''
   let compareB = ''
+  $: if (activeTab !== 'compare' && comparisonRequest) invalidateComparison()
   let eventSource: EventSource | null = null
   let lastLogRefresh = 0
   let logRefreshInFlight = false
@@ -128,6 +130,8 @@
       includeTuning = true
       await loadRuns()
       for (const id of [a, b]) if (!runs.some(run => run.id === id)) { const response = await requestJSON<{run: Run}>(`/api/runs/${encodeURIComponent(id)}`); runs = [...runs, response.run] }
+      if (activeTab !== 'tuning') return
+      compareConditions = []
       compareA = a; compareB = b; activeTab = 'compare'
       await compareRuns(a, b)
     } catch (error) { message = errorMessage(error) }
@@ -381,19 +385,28 @@
     document.getElementById('config-input-format')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
-  async function compareRuns(runA = compareA, runB = compareB, conditions: FeatureCondition[] = []) {
+  function invalidateComparison() {
+    comparisonRequest?.abort()
+    comparisonRequest = null
     comparison = null
-    comparing = true
+  }
+
+  async function compareRuns(runA: string, runB: string, conditions: FeatureCondition[] = []) {
+    invalidateComparison()
+    const request = new AbortController()
+    comparisonRequest = request
     try {
-      comparison = await requestJSON<Comparison>('/api/compare', {
+      const result = await requestJSON<Comparison>('/api/compare', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: request.signal,
         body: JSON.stringify({ run_a: runA, run_b: runB, conditions })
       })
+      if (!request.signal.aborted && result.run_a === compareA && result.run_b === compareB) comparison = result
     } catch (error) {
-      message = errorMessage(error)
+      if (!request.signal.aborted) message = errorMessage(error)
     } finally {
-      comparing = false
+      if (comparisonRequest === request) comparisonRequest = null
     }
   }
 
@@ -443,7 +456,7 @@
           <RunTable bind:query={runQuery} {runs} selectedRunId={selectedRun?.id ?? ''} onSelect={openRunDetail} />
         {/if}
       {:else if activeTab === 'compare'}
-        <ComparePage bind:compareA bind:compareB {runs} {comparison} features={analysisFeatures} objective={configData?.project.objective ?? 'max'} loading={comparing} onCompare={compareRuns} onInvalidate={() => comparison = null} onConfigureInputFormat={configureInputFormat} />
+        <ComparePage bind:compareA bind:compareB bind:conditions={compareConditions} {runs} {comparison} features={analysisFeatures} objective={configData?.project.objective ?? 'max'} loading={comparisonRequest !== null} onCompare={compareRuns} onInvalidate={invalidateComparison} onConfigureInputFormat={configureInputFormat} />
       {:else if activeTab === 'settings'}
         <SettingsPage {configData} onSave={saveConfig} />
       {/if}

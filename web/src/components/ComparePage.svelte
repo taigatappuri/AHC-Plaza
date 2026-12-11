@@ -3,11 +3,10 @@
   import { errorMessage, requestJSON } from '../lib/api'
   import { comparisonCasesForResult } from '../lib/comparison-cases'
   import { formatScore, runLabel } from '../lib/formatters'
-  import type { CaseResult, Comparison, InputFeatureDefinition, Run, FeatureCondition, FeatureConditionOperator } from '../lib/types'
+  import type { CaseResult, Comparison, DraftCondition, InputFeatureDefinition, Run, FeatureCondition, FeatureConditionOperator } from '../lib/types'
   import ComparisonHistogram from './ComparisonHistogram.svelte'
   import VisualizerPanel from './VisualizerPanel.svelte'
 
-  type DraftCondition = Omit<FeatureCondition, 'value'> & { id: number; value?: number }
   type RunCasesResponse = { cases: CaseResult[] }
   type ComparisonCase = { id: string; a: CaseResult; b: CaseResult }
 
@@ -15,6 +14,7 @@
   export let compareA = ''
   export let compareB = ''
   export let comparison: Comparison | null = null
+  export let conditions: DraftCondition[] = []
   export let features: InputFeatureDefinition[] = []
   export let objective: 'max' | 'min' = 'max'
   export let loading = false
@@ -26,8 +26,6 @@
     { value: '<', label: '<' }, { value: '<=', label: '≤' }, { value: '=', label: '=' },
     { value: '!=', label: '≠' }, { value: '>=', label: '≥' }, { value: '>', label: '>' }
   ]
-  let conditions: DraftCondition[] = []
-  let nextConditionID = 1
   let comparisonCases: ComparisonCase[] = []
   let selectedCaseID = ''
   let caseLoading = false
@@ -58,7 +56,11 @@
   const isRunBVerdict = (result: Comparison) => result.significant && result.confidence_high !== null && result.confidence_high < 0
   const signedScore = (value: number) => `${value > 0 ? '+' : ''}${formatScore(value)}`
   const signedPercent = (value: number) => `${value > 0 ? '+' : ''}${(value * 100).toFixed(2)}%`
-  const differenceLabel = () => objective === 'max' ? 'A − B' : 'B − A'
+  function differenceLabel(result: Comparison, runs: Run[], objective: 'max' | 'min') {
+    const a = 'A ' + runLabel(runs.find(run => run.id === result.run_a)?.run_number, result.run_a)
+    const b = 'B ' + runLabel(runs.find(run => run.id === result.run_b)?.run_number, result.run_b)
+    return objective === 'max' ? `${a} − ${b}` : `${b} − ${a}`
+  }
   const pValue = (value: number) => value < 0.001 ? 'p < 0.001' : `p = ${value.toFixed(3)}`
   const formatWorkerBreakdown = (counts: Record<string, number>) => Object.entries(counts)
     .sort(([a], [b]) => a.localeCompare(b))
@@ -129,7 +131,8 @@
 
   function addCondition() {
     if (!features[0] || conditions.length >= 32) return
-    conditions = [...conditions, { id: nextConditionID++, feature: features[0].name, operator: '<=' }]
+    const id = (conditions.at(-1)?.id ?? 0) + 1
+    conditions = [...conditions, { id, feature: features[0].name, operator: '<=' }]
     onInvalidate()
   }
 
@@ -173,7 +176,7 @@
   {#if comparison}
     <div class="comparison-result">
       <header class="result-lead">
-        <div><span>{differenceLabel()}</span><strong>{signedScore(comparison.mean_improvement)}</strong><em>{signedPercent(comparison.improvement_rate)}</em></div>
+        <div><span>{differenceLabel(comparison, runs, objective)}</span><strong>{signedScore(comparison.mean_improvement)}</strong><em>{signedPercent(comparison.improvement_rate)}</em></div>
         <span class:run-a-verdict={isRunAVerdict(comparison)} class:run-b-verdict={isRunBVerdict(comparison)} class="verdict">{verdict(comparison)}</span>
       </header>
       <div class="result-evidence">

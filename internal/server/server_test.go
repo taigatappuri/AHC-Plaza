@@ -283,6 +283,13 @@ func TestCompareRuns(t *testing.T) {
 	if !strings.Contains(response.Body.String(), `"significant"`) {
 		t.Fatalf("comparison = %s", response.Body.String())
 	}
+	var result comparisonResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.RunA != runID || result.RunB != secondID {
+		t.Fatalf("comparison pair = (%s, %s), want (%s, %s)", result.RunA, result.RunB, runID, secondID)
+	}
 }
 
 func TestCompareRunsAppliesInputConditionsBeforeStatisticalTest(t *testing.T) {

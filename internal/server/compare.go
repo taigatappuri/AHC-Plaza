@@ -40,6 +40,8 @@ type comparisonWorkerSummary struct {
 
 type comparisonResponse struct {
 	statistics.Comparison
+	RunA             string                  `json:"run_a"`
+	RunB             string                  `json:"run_b"`
 	Filter           comparisonFilterSummary `json:"filter"`
 	WorkerComparison comparisonWorkerSummary `json:"worker_comparison"`
 }
@@ -97,7 +99,10 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 	}
 	filterSummary.MatchedCaseCount = comparison.CaseCount
 	workerComparison := summarizeWorkerComparison(casesA, casesB)
-	writeJSON(w, http.StatusOK, comparisonResponse{Comparison: comparison, Filter: filterSummary, WorkerComparison: workerComparison})
+	writeJSON(w, http.StatusOK, comparisonResponse{
+		Comparison: comparison, RunA: runA.ID, RunB: runB.ID,
+		Filter: filterSummary, WorkerComparison: workerComparison,
+	})
 }
 
 func summarizeWorkerComparison(casesA, casesB []domain.CaseResult) comparisonWorkerSummary {
