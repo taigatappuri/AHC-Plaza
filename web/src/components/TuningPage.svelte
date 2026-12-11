@@ -24,7 +24,9 @@
   let scan: TuneScan | null = null, parameters: TuneParameter[] = [], environment: TuneEnvironment | null = null
   let studies: TuneStudy[] = [], detail: TuneDetail | null = null, rows: TuneTrial[] = [], history: TuneTrial[] = []
   let message = '', busy = false, page = 0, additional = 0
-  let events: EventSource | null = null, refreshing = false, destroyed = false
+  let events: EventSource | null = null, destroyed = false
+  let refreshRequest: AbortController | null = null
+  $: refreshing = refreshRequest !== null
   let selectedTrial: number | null = null
   let selectedStudyID = ""
   let previousParameters: TuneParameter[] = [], caseCount: number | null = null, countInput = ""
@@ -71,35 +73,72 @@
   async function saveProfile() { await action(async () => { parameters = await requestJSON<TuneParameter[]>('/api/tuning/profiles', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ solver, hash: scan?.hash, parameters }) }); message = 'このソース用の探索設定を保存しました。' }) }
   async function start() { await action(async () => { const s = await post<TuneStudy>('studies', { solver, input_dir: inputDir, source_hash: scan?.hash, parameters, trials, threads, timeout_ms: timeoutMS, seed, distributed, include_local: includeLocal, time_scaling: timeScaling }); await loadStudies(); await selectStudy(s.id) }) }
   async function refresh(id: string) {
-    if (refreshing || destroyed) return; refreshing = true
+    if (refreshRequest || id !== selectedStudyID || destroyed) return
+    const request = new AbortController()
+    refreshRequest = request
+    const options = { signal: request.signal }
+    const path = `/api/tuning/studies/${encodeURIComponent(id)}`
     try {
-      const incoming = await requestJSON<TuneDetail>(`/api/tuning/studies/${id}`)
-      if (id !== selectedStudyID || destroyed) return
+      const [incoming, trials] = await Promise.all([
+        requestJSON<TuneDetail>(path, options),
+        requestJSON<TuneTrial[]>(`${path}/trials?offset=${page * 50}&limit=50`, options)
+      ])
+      if (request.signal.aborted) return
       detail = incoming
-      studies=studies.map(study=>study.id===id ? incoming.study : study)
-      if(environment?.available && !environment.ready) environment=await requestJSON<TuneEnvironment>("/api/tuning/environment")
-      rows = await requestJSON<TuneTrial[]>(`/api/tuning/studies/${id}/trials?offset=${page * 50}&limit=50`)
-      const count = detail.study.completed + detail.study.failed
+      rows = trials
+      studies = studies.map(study => study.id === id ? incoming.study : study)
+      if (environment?.available && !environment.ready) {
+        environment = await requestJSON<TuneEnvironment>('/api/tuning/environment', options)
+      }
+      const count = incoming.study.completed + incoming.study.failed
       if (history.length > count) history = []
       for (let offset = trialHistoryOffset(history.length, count); offset < count;) {
-        const incomingTrials = await requestJSON<TuneTrial[]>(`/api/tuning/studies/${id}/trials?offset=${offset}&limit=${trialHistoryLimit(offset, count)}`)
-        if (id !== selectedStudyID || destroyed || incomingTrials.length === 0) break
+        const incomingTrials = await requestJSON<TuneTrial[]>(`${path}/trials?offset=${offset}&limit=${trialHistoryLimit(offset, count)}`, options)
+        if (request.signal.aborted || incomingTrials.length === 0) break
         history = mergeTrialHistory(history, incomingTrials, offset)
         offset += incomingTrials.length
       }
-    } finally { refreshing = false }
+    } catch (error) {
+      if (!request.signal.aborted) throw error
+    } finally {
+      if (refreshRequest === request) refreshRequest = null
+    }
   }
+
+  function clearStudy() {
+    events?.close()
+    events = null
+    refreshRequest?.abort()
+    refreshRequest = null
+    selectedStudyID = ''
+    detail = null
+    rows = []
+    history = []
+    page = 0
+    selectedTrial = null
+    additional = 0
+  }
+
   async function selectStudy(id: string) {
-    events?.close(); selectedStudyID = id; page = 0; selectedTrial = null; history = []; while (refreshing) await new Promise(resolve => setTimeout(resolve, 30)); await refresh(id)
-    if (destroyed) return; events = new EventSource(`/api/tuning/studies/${id}/events`)
-    events.onopen = () => { void refresh(id).catch(e => message = errorMessage(e)) }
-    events.addEventListener('status', () => { void refresh(id).catch(e => message = errorMessage(e)) })
+    clearStudy()
+    selectedStudyID = id
+    try {
+      await refresh(id)
+    } catch (error) {
+      if (selectedStudyID === id) clearStudy()
+      throw error
+    }
+    if (destroyed || selectedStudyID !== id) return
+    events = new EventSource(`/api/tuning/studies/${encodeURIComponent(id)}/events`)
+    const refreshSelected = () => { void refresh(id).catch(e => message = errorMessage(e)) }
+    events.onopen = refreshSelected
+    events.addEventListener('status', refreshSelected)
   }
   async function stop(immediate: boolean) { if (!detail) return; await action(async () => { await post(`studies/${detail!.study.id}/${immediate ? 'cancel' : 'pause'}`); message = immediate ? '評価を中断しています。' : '現在の候補の評価後に停止します。' }) }
   async function resume() { if (!detail) return; await action(async () => { await post(`studies/${detail!.study.id}/resume`, { additional_trials: additional }); additional = 0; await refresh(detail!.study.id) }) }
   async function exportSource() { if (!detail) return; await action(async () => { const result = await post<{ path: string; source: string }>(`studies/${detail!.study.id}/export`, { number: selectedTrial }); const url = URL.createObjectURL(new Blob([result.source], { type: 'text/plain;charset=utf-8' })); const a = document.createElement('a'); a.href = url; a.download = result.path.split('/').pop() ?? 'main.best.cpp'; a.click(); URL.revokeObjectURL(url); message = `保存しました: ${result.path}` }) }
-  async function deleteStudy() { if (!detail || active) return; const id = detail.study.id; if (!confirm(`Study ${id} を削除します。関連Runを含む約 ${mb(detail.usage_bytes)} を解放します。この操作は取り消せません。`)) return; await action(async () => { await requestJSON(`/api/tuning/studies/${id}`, { method: 'DELETE' }); events?.close(); detail = null; rows = []; history = []; selectedStudyID = ''; await loadStudies(); message = `Study ${id} を削除しました。` }) }
-  onMount(() => { void Promise.all([loadStudies(), loadInputDirectories(), requestJSON<TuneEnvironment>('/api/tuning/environment').then(v => environment = v)]).catch(e => message = errorMessage(e)); return () => { destroyed = true; events?.close() } })
+  async function deleteStudy() { if (!detail || active) return; const id = detail.study.id; if (!confirm(`Study ${id} を削除します。関連Runを含む約 ${mb(detail.usage_bytes)} を解放します。この操作は取り消せません。`)) return; await action(async () => { await requestJSON(`/api/tuning/studies/${id}`, { method: 'DELETE' }); clearStudy(); await loadStudies(); message = `Study ${id} を削除しました。` }) }
+  onMount(() => { void Promise.all([loadStudies(), loadInputDirectories(), requestJSON<TuneEnvironment>('/api/tuning/environment').then(v => environment = v)]).catch(e => message = errorMessage(e)); return () => { destroyed = true; events?.close(); refreshRequest?.abort() } })
 </script>
 
 <div class="tuning">
@@ -144,7 +183,7 @@
   </section>
 
   <section><div class="heading"><h2>保存したチューニング</h2><button onclick={() => action(loadStudies)}>一覧を更新</button></div>
-    <div class="select-field"><span class="select-label">Study</span><AppleSelect ariaLabel="Study" value={detail?.study.id ?? ''} options={studyOptions} placeholder="選択してください" onChange={(nextID) => action(() => selectStudy(nextID))} /></div>
+    <div class="select-field"><span class="select-label">Study</span><AppleSelect ariaLabel="Study" value={selectedStudyID} disabled={busy} options={studyOptions} placeholder="選択してください" onChange={(nextID) => action(() => selectStudy(nextID))} /></div>
   </section>
   {#if detail}
     <section>
