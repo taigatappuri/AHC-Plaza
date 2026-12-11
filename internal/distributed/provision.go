@@ -539,6 +539,39 @@ func ProvisionRemoteWorker(ctx context.Context, req ProvisionRequest, creds Cred
 	return res, nil
 }
 
+// SaveProvisionedWorker は初回のローカル基準値を実測し、同じ接続先の再セットアップでは ID を引き継ぐ。
+func SaveProvisionedWorker(ctx context.Context, path string, res ProvisionResult) (WorkerNode, error) {
+	cfg, err := LoadWorkersConfig(path)
+	if err != nil {
+		return WorkerNode{}, err
+	}
+	var local BenchmarkResponse
+	if res.Benchmark != nil && cfg.Settings.LocalBenchmarkScore == 0 {
+		local, err = RunParallelBenchmark(ctx, cfg.Settings.LocalThreads)
+		if err != nil {
+			return WorkerNode{}, err
+		}
+	}
+	var node WorkerNode
+	saved, err := UpdateWorkersConfig(path, func(current *WorkersConfig) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if local.Score > 0 && current.Settings.LocalBenchmarkScore == 0 && current.Settings.LocalThreads == cfg.Settings.LocalThreads {
+			current.Settings.LocalBenchmarkScore = local.Score
+			current.Settings.LocalBenchmarkAt = nowRFC3339()
+		}
+		node = current.RegisterWorker(res.Node)
+		current.RecalculateSpeedFactors()
+		return nil
+	})
+	if err != nil {
+		return WorkerNode{}, err
+	}
+	node, _, _ = saved.FindNode(node.ID)
+	return node, nil
+}
+
 func probeRemoteHost(ctx context.Context, sess *sshSession) (remoteProbe, error) {
 	script := `
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"

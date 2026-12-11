@@ -66,6 +66,9 @@ int main() {
 // RunParallelBenchmark は指定並列数（0 の場合は CPU 数）で同時にベンチマークを実行し、
 // 1スレッドあたりの平均実効スループット（score）を返します。
 func RunParallelBenchmark(ctx context.Context, threads int) (BenchmarkResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return BenchmarkResponse{}, err
+	}
 	if threads <= 0 {
 		threads = runtime.NumCPU()
 		if threads < 1 {
@@ -75,6 +78,9 @@ func RunParallelBenchmark(ctx context.Context, threads int) (BenchmarkResponse, 
 	started := time.Now()
 	if _, err := exec.LookPath("g++"); err == nil {
 		score, err := runCPPParallelBenchmark(ctx, threads)
+		if ctx.Err() != nil {
+			return BenchmarkResponse{}, ctx.Err()
+		}
 		if err == nil && score > 0 && !math.IsNaN(score) && !math.IsInf(score, 0) {
 			return BenchmarkResponse{
 				Score:      math.Round(score*100) / 100,
@@ -85,6 +91,9 @@ func RunParallelBenchmark(ctx context.Context, threads int) (BenchmarkResponse, 
 		}
 	}
 	score := runGoParallelBenchmark(ctx, threads)
+	if err := ctx.Err(); err != nil {
+		return BenchmarkResponse{}, err
+	}
 	return BenchmarkResponse{
 		Score:      math.Round(score*100) / 100,
 		Threads:    threads,

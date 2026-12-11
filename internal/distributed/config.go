@@ -2,15 +2,18 @@ package distributed
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -121,6 +124,24 @@ func LoadWorkersConfig(path string) (WorkersConfig, error) {
 
 // SaveWorkersConfig は設定を検証して 0600 権限で保存します。
 func SaveWorkersConfig(path string, cfg WorkersConfig) (WorkersConfig, error) {
+	return writeWorkersConfig(path, func(string) (WorkersConfig, error) {
+		return cfg, nil
+	})
+}
+
+// UpdateWorkersConfig は CLI と複数の GUI 間で、読み込みから置き換えまでを排他する。
+func UpdateWorkersConfig(path string, edit func(*WorkersConfig) error) (WorkersConfig, error) {
+	return writeWorkersConfig(path, func(path string) (WorkersConfig, error) {
+		cfg, err := LoadWorkersConfig(path)
+		if err != nil {
+			return WorkersConfig{}, err
+		}
+		err = edit(&cfg)
+		return cfg, err
+	})
+}
+
+func writeWorkersConfig(path string, next func(string) (WorkersConfig, error)) (WorkersConfig, error) {
 	if path == "" {
 		var err error
 		path, err = DefaultConfigPath()
@@ -128,32 +149,94 @@ func SaveWorkersConfig(path string, cfg WorkersConfig) (WorkersConfig, error) {
 			return WorkersConfig{}, err
 		}
 	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return WorkersConfig{}, fmt.Errorf("設定ディレクトリを作成できません: %w", err)
+	}
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return WorkersConfig{}, err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return WorkersConfig{}, err
+	}
+	cfg, err := next(path)
+	if err != nil {
+		return WorkersConfig{}, err
+	}
 	normalizeConfig(&cfg)
 	if err := cfg.Validate(); err != nil {
 		return WorkersConfig{}, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return WorkersConfig{}, fmt.Errorf("設定ディレクトリを作成できません: %w", err)
-	}
-	tmp := path + ".tmp"
-	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	file, err := os.CreateTemp(filepath.Dir(path), ".workers-*.toml")
 	if err != nil {
 		return WorkersConfig{}, fmt.Errorf("計算資源設定を開けません: %w", err)
 	}
+	tmp := file.Name()
+	defer os.Remove(tmp)
 	if err := toml.NewEncoder(file).Encode(cfg); err != nil {
 		file.Close()
-		_ = os.Remove(tmp)
 		return WorkersConfig{}, fmt.Errorf("計算資源設定を書き込めません: %w", err)
 	}
 	if err := file.Close(); err != nil {
-		_ = os.Remove(tmp)
 		return WorkersConfig{}, fmt.Errorf("計算資源設定を閉じられません: %w", err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
 		return WorkersConfig{}, fmt.Errorf("計算資源設定を保存できません: %w", err)
 	}
 	return cfg, nil
+}
+
+// RegisterWorker は同じ接続先の再登録でも ID を維持する。
+func (c *WorkersConfig) RegisterWorker(node WorkerNode) WorkerNode {
+	node.URL = strings.TrimRight(strings.TrimSpace(node.URL), "/")
+	for i, previous := range c.Workers {
+		if previous.URL == node.URL {
+			node.ID = previous.ID
+			if node.BenchmarkScore == 0 && node.Threads == previous.Threads {
+				node.BenchmarkScore = previous.BenchmarkScore
+				node.BenchmarkThreads = previous.BenchmarkThreads
+				node.BenchmarkAt = previous.BenchmarkAt
+				node.SpeedFactor = previous.SpeedFactor
+			}
+			c.Workers[i] = node
+			return node
+		}
+	}
+	c.Workers = append(c.Workers, node)
+	return node
+}
+
+func (c *WorkersConfig) AddWorker(node WorkerNode) error {
+	for _, w := range c.Workers {
+		if w.URL == strings.TrimRight(strings.TrimSpace(node.URL), "/") {
+			return fmt.Errorf("この接続先はすでに登録されています: %s", w.Name)
+		}
+	}
+	c.Workers = append(c.Workers, node)
+	return nil
+}
+
+var ErrWorkerNotFound = errors.New("ワーカーが見つかりません")
+
+func (c *WorkersConfig) RemoveWorker(id string) error {
+	_, idx, ok := c.FindNode(id)
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrWorkerNotFound, id)
+	}
+	c.Workers = append(c.Workers[:idx], c.Workers[idx+1:]...)
+	return nil
+}
+
+func (c *WorkersConfig) RemoveDeployment(node WorkerNode) error {
+	current, _, exists := c.FindNode(node.ID)
+	if !exists {
+		return nil
+	}
+	if current.URL != node.URL || current.Token != node.Token || current.SSHHost != node.SSHHost || current.DeployMode != node.DeployMode || current.ContainerName != node.ContainerName {
+		return errors.New("処理中に接続先が更新されたため、現在の登録を保持しました")
+	}
+	return c.RemoveWorker(node.ID)
 }
 
 func normalizeConfig(cfg *WorkersConfig) {
@@ -179,7 +262,9 @@ func normalizeConfig(cfg *WorkersConfig) {
 			w.Name = w.ID
 		}
 		if w.ID == "" && w.Name != "" {
-			w.ID = GenerateNodeID(w.Name)
+			// ID がない手書き設定も、保存するまでの複数の読み込みで同じノードを指す。
+			digest := sha256.Sum256([]byte(w.URL))
+			w.ID = fmt.Sprintf("%s-%x", nodeIDPrefix(w.Name), digest[:6])
 		}
 	}
 }
@@ -187,6 +272,12 @@ func normalizeConfig(cfg *WorkersConfig) {
 var nonSlugPattern = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
 
 func GenerateNodeID(name string) string {
+	raw := make([]byte, 3)
+	_, _ = rand.Read(raw)
+	return fmt.Sprintf("%s-%s", nodeIDPrefix(name), hex.EncodeToString(raw))
+}
+
+func nodeIDPrefix(name string) string {
 	slug := strings.ToLower(strings.Trim(nonSlugPattern.ReplaceAllString(strings.TrimSpace(name), "-"), "-"))
 	if slug == "" {
 		slug = "worker"
@@ -194,9 +285,7 @@ func GenerateNodeID(name string) string {
 	if len(slug) > 24 {
 		slug = slug[:24]
 	}
-	raw := make([]byte, 3)
-	_, _ = rand.Read(raw)
-	return fmt.Sprintf("%s-%s", slug, hex.EncodeToString(raw))
+	return slug
 }
 
 func GenerateToken() (string, error) {
@@ -214,13 +303,16 @@ func (c WorkersConfig) Validate() error {
 	if c.Settings.LocalThreads < 0 {
 		return errors.New("local_threads は 0 以上にしてください")
 	}
-	if c.Settings.LocalBenchmarkScore < 0 {
+	if !finiteNonnegative(c.Settings.LocalBenchmarkScore) {
 		return errors.New("local_benchmark_score は 0 以上にしてください")
 	}
 	seenIDs := make(map[string]struct{}, len(c.Workers))
 	for i, w := range c.Workers {
 		if w.ID == "" {
 			return fmt.Errorf("workers[%d].id は必須です", i)
+		}
+		if w.ID == "local" {
+			return fmt.Errorf("workers[%d].id の local はローカル計算資源用の予約名です", i)
 		}
 		if _, dup := seenIDs[w.ID]; dup {
 			return fmt.Errorf("workers[%d].id が重複しています: %q", i, w.ID)
@@ -235,8 +327,8 @@ func (c WorkersConfig) Validate() error {
 		if w.Threads < 0 {
 			return fmt.Errorf("workers[%d].threads は 0 以上にしてください", i)
 		}
-		if w.SpeedFactor < 0 {
-			return fmt.Errorf("workers[%d].speed_factor は 0 以上にしてください", i)
+		if !finiteNonnegative(w.SpeedFactor) || !finiteNonnegative(w.BenchmarkScore) {
+			return fmt.Errorf("workers[%d] の速度係数とベンチマーク値には 0 以上の有限値を指定してください", i)
 		}
 		if w.SSHPort < 0 || w.SSHPort > 65535 {
 			return fmt.Errorf("workers[%d].ssh_port が不正です", i)
@@ -246,6 +338,10 @@ func (c WorkersConfig) Validate() error {
 		}
 	}
 	return nil
+}
+
+func finiteNonnegative(v float64) bool {
+	return v >= 0 && !math.IsInf(v, 0)
 }
 
 func ValidateWorkerURL(raw string) error {
