@@ -9,7 +9,6 @@
   import VisualizerPanel from './VisualizerPanel.svelte'
   import AppleSelect from './AppleSelect.svelte'
 
-  type RunCasesResponse = { cases: CaseResult[] }
   type ComparisonCase = { id: string; a: CaseResult; b: CaseResult }
 
   export let runs: Run[] = []
@@ -134,16 +133,10 @@
     comparisonCases = []
     selectedCaseID = ''
     try {
-      const [detailA, detailB] = await Promise.all([
-        requestJSON<RunCasesResponse>(`/api/runs/${encodeURIComponent(runAID)}`),
-        requestJSON<RunCasesResponse>(`/api/runs/${encodeURIComponent(runBID)}`)
-      ])
+      const query = new URLSearchParams({ run_a: runAID, run_b: runBID })
+      const cases = await requestJSON<ComparisonCase[]>(`/api/compare/cases?${query}`)
       if (serial !== caseRequestSerial || pair !== runPair) return
-      const casesB = new Map(detailB.cases.map((item) => [item.input_case_id, item]))
-      comparisonCases = detailA.cases.flatMap((a) => {
-        const b = casesB.get(a.input_case_id)
-        return b ? [{ id: a.input_case_id, a, b }] : []
-      })
+      comparisonCases = cases
       selectedCaseID = comparisonCases[0]?.id ?? ''
     } catch (reason) {
       if (serial === caseRequestSerial && pair === runPair) caseError = errorMessage(reason)
@@ -255,9 +248,10 @@
     <div class="empty-state compact"><strong>{loading ? '比較中…' : '比較を実行すると結果を表示します'}</strong></div>
   {/if}
 
-  <section class="comparison-visualizer-section" hidden={!runPair}>
+  {#if runPair && !error}
+  <section class="comparison-visualizer-section">
     <header>
-      <div><h2>ケースをビジュアライザで比較</h2><p>同じケース ID の各 Run の入力と出力を表示します。</p></div>
+      <div><h2>ケースをビジュアライザで比較</h2><p>同じ入力に対する各Runの出力を表示します。</p></div>
       {#if selectedComparisonCase}<span class="count-badge">{comparison?.filter.active ? '対象' : '共通'} {selectableComparisonCases.length}件</span>{/if}
     </header>
 
@@ -297,6 +291,7 @@
       {/if}
     {/if}
   </section>
+  {/if}
 </section>
 
 <style>

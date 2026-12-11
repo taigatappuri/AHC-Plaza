@@ -210,6 +210,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/input-generate-tool", s.handleToolInputGenerate)
 	mux.HandleFunc("GET /api/input-features", s.handleInputFeatures)
 	mux.HandleFunc("POST /api/compare", s.handleCompare)
+	mux.HandleFunc("GET /api/compare/cases", s.handleComparisonCases)
 	for _, method := range []string{"GET", "POST"} {
 		mux.HandleFunc(method+" /api/workers", s.handleWorkersRoot)
 	}

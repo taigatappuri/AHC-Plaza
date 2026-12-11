@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/taigatappuri/AHC-Plaza/internal/cases"
 	"github.com/taigatappuri/AHC-Plaza/internal/config"
 	"github.com/taigatappuri/AHC-Plaza/internal/domain"
 )
@@ -259,7 +260,7 @@ func TestCompareRuns(t *testing.T) {
 	now := time.Now().UTC()
 	if err := server.Store.SaveRun(context.Background(), domain.Run{
 		ID: secondID, Problem: "demo", Objective: "max", SolverPath: "solver/main.cpp",
-		InputDir: "ahc-plaza/inputs/cases", SourcePath: "ahc-plaza/runs/second/source.cpp", SourceHash: "b",
+		InputDir: "ahc-plaza/inputs/cases", InputCasesHash: "same-inputs", SourcePath: "ahc-plaza/runs/second/source.cpp", SourceHash: "b",
 		ConfigHash: "c", PahcerVersion: "test", CompilerVersion: "test", Status: domain.RunSucceeded,
 		CreatedAt: now.Add(time.Second), StartedAt: now.Add(time.Second),
 	}); err != nil {
@@ -320,7 +321,7 @@ func TestCompareRunsAppliesInputConditionsBeforeStatisticalTest(t *testing.T) {
 	now := time.Now().UTC()
 	if err := server.Store.SaveRun(context.Background(), domain.Run{
 		ID: secondID, Problem: "demo", Objective: "max", SolverPath: "solver/main.cpp",
-		InputDir: "ahc-plaza/inputs/cases", SourcePath: "ahc-plaza/runs/filtered-second/source.cpp", SourceHash: "b",
+		InputDir: "ahc-plaza/inputs/cases", InputCasesHash: "same-inputs", SourcePath: "ahc-plaza/runs/filtered-second/source.cpp", SourceHash: "b",
 		ConfigHash: "c", PahcerVersion: "test", CompilerVersion: "test", Status: domain.RunSucceeded,
 		CreatedAt: now.Add(time.Second), StartedAt: now.Add(time.Second),
 	}); err != nil {
@@ -358,6 +359,90 @@ func TestCompareRunsAppliesInputConditionsBeforeStatisticalTest(t *testing.T) {
 	server.Handler().ServeHTTP(response, request)
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("invalid condition status = %d, body = %s", response.Code, response.Body.String())
+	}
+}
+
+func TestCompareRunsRequiresMatchingInputContents(t *testing.T) {
+	server, firstID := newTestServer(t)
+	defer server.Close()
+	ctx := context.Background()
+	first, err := server.Store.GetRun(ctx, firstID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Store.SaveInputCases(ctx, firstID, []domain.InputCase{
+		{ID: "0000", SHA256: "first-input-0"}, {ID: "0001", SHA256: "first-input-1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		inputHashes []string
+		caseStatus  string
+		wantStatus  int
+	}{
+		{"partial-overlap", []string{"other-input-0", "first-input-1"}, "succeeded", http.StatusOK},
+		{"all-changed", []string{"other-input-0", "other-input-1"}, "succeeded", http.StatusBadRequest},
+		{"missing-manifest", nil, "succeeded", http.StatusBadRequest},
+		{"only-match-is-invalid", []string{"other-input-0", "first-input-1"}, "wa", http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var inputs []domain.InputCase
+			for i, hash := range tc.inputHashes {
+				inputs = append(inputs, domain.InputCase{ID: fmt.Sprintf("%04d", i), SHA256: hash})
+			}
+			second := first
+			second.ID = tc.name
+			second.InputCasesHash = cases.HashList(inputs)
+			if err := server.Store.SaveRun(ctx, second); err != nil {
+				t.Fatal(err)
+			}
+			if err := server.Store.SaveInputCases(ctx, second.ID, inputs); err != nil {
+				t.Fatal(err)
+			}
+			if err := server.Store.SaveCaseResults(ctx, []domain.CaseResult{
+				{RunID: second.ID, InputCaseID: "0000", Score: 999, Status: "succeeded", WorkerName: "remote"},
+				{RunID: second.ID, InputCaseID: "0001", Score: 25, Status: tc.caseStatus},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			preview := httptest.NewRecorder()
+			server.Handler().ServeHTTP(preview, httptest.NewRequest(http.MethodGet, "/api/compare/cases?run_a="+firstID+"&run_b="+second.ID, nil))
+			var pairs []comparisonCase
+			if err := json.Unmarshal(preview.Body.Bytes(), &pairs); err != nil || preview.Code != http.StatusOK {
+				t.Fatalf("preview = %d %s", preview.Code, preview.Body)
+			}
+			body := fmt.Sprintf(`{"run_a":%q,"run_b":%q}`, firstID, second.ID)
+			response := httptest.NewRecorder()
+			server.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/compare", strings.NewReader(body)))
+			if response.Code != tc.wantStatus {
+				t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+			}
+			if tc.wantStatus == http.StatusBadRequest {
+				if pairs == nil || len(pairs) != 0 {
+					t.Fatalf("preview cases = %+v", pairs)
+				}
+				if !strings.Contains(response.Body.String(), "共通ケースがありません") {
+					t.Fatalf("body = %s", response.Body.String())
+				}
+				return
+			}
+			var result comparisonResponse
+			if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			if len(pairs) != 1 || len(result.Pairs) != 1 || pairs[0].ID != result.Pairs[0].InputCaseID ||
+				pairs[0].A.Score != result.MeanA || pairs[0].B.Score != result.MeanB {
+				t.Fatalf("preview cases = %+v, comparison = %+v", pairs, result)
+			}
+			if result.CaseCount != 1 || result.Pairs[0].InputCaseID != "0001" ||
+				result.MeanA != 20 || result.MeanB != 25 || result.Filter.OriginalCaseCount != 1 ||
+				result.WorkerComparison.MismatchedCaseCount != 0 {
+				t.Fatalf("comparison = %#v", result)
+			}
+		})
 	}
 }
 
@@ -490,7 +575,7 @@ setting_file = "pahcer_config.toml"
 	now := time.Now().UTC()
 	run := domain.Run{
 		ID: "run-first", Problem: "demo", Objective: "max", SolverPath: "solver/main.cpp",
-		InputDir: "ahc-plaza/inputs/cases", SourcePath: "ahc-plaza/runs/run-first/source.cpp", SourceHash: "a",
+		InputDir: "ahc-plaza/inputs/cases", InputCasesHash: "same-inputs", SourcePath: "ahc-plaza/runs/run-first/source.cpp", SourceHash: "a",
 		ConfigHash: "c", PahcerVersion: "test", CompilerVersion: "test", Status: domain.RunSucceeded,
 		CreatedAt: now, StartedAt: now,
 	}
