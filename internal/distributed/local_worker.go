@@ -51,6 +51,7 @@ func NewLocalWorker(runDir, pahcerBinary, caseRunner string, threads int) *Local
 func (l *LocalWorker) ID() string           { return "local" }
 func (l *LocalWorker) Name() string         { return "local" }
 func (l *LocalWorker) IsLocal() bool        { return true }
+func (l *LocalWorker) ConfiguredThreads() int { return l.threads }
 func (l *LocalWorker) Threads() int         { return l.threads }
 func (l *LocalWorker) SpeedFactor() float64 { return l.speedFactor }
 

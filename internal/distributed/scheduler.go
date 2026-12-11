@@ -108,7 +108,7 @@ func BuildWorkerRunOptions(worker Worker, baseTimeoutMS int, timeScaling bool) W
 		fmt.Sprintf("AHC_PLAZA_TIME_LIMIT_MS=%d", adjustedMS),
 	}
 	return WorkerRunOptions{
-		Threads:       worker.Threads(),
+		Threads:       worker.ConfiguredThreads(),
 		TimeoutMS:     adjustedMS,
 		BaseTimeoutMS: baseTimeoutMS,
 		SpeedFactor:   sf,
@@ -302,6 +302,9 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 				progressMu.Unlock()
 				return
 			}
+			if resp.EffectiveThread > 0 {
+				wOpts.Threads = resp.EffectiveThread
+			}
 			prepMu.Lock()
 			prepared = append(prepared, preparedWorker{worker: w, opts: wOpts, resp: resp})
 			if compilerVer == "" && resp.CompilerVersion != "" {
@@ -388,39 +391,29 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 
 	// フォールバックキュー（脱落したワーカーの未完了チャンクを他ワーカーが引き継ぐ）
 	var fallbackQueue []seedChunk
-	var aliveCount = len(prepared)
-	queueCond := sync.NewCond(&queueMu)
 
 	popChunk := func(workerID string) (seedChunk, bool) {
 		queueMu.Lock()
 		defer queueMu.Unlock()
-		for {
-			if runCtx.Err() != nil {
-				return seedChunk{}, false
-			}
-			if len(workerQueues[workerID]) > 0 {
-				ch := workerQueues[workerID][0]
-				workerQueues[workerID] = workerQueues[workerID][1:]
-				return ch, true
-			}
-			if len(sharedQueue) > 0 {
-				ch := sharedQueue[0]
-				sharedQueue = sharedQueue[1:]
-				return ch, true
-			}
-			if len(fallbackQueue) > 0 {
-				ch := fallbackQueue[0]
-				fallbackQueue = fallbackQueue[1:]
-				return ch, true
-			}
-			// 他のワーカーがまだ実行中の場合、フェイルオーバー発生の可能性を考慮して少し待機するか、
-			// 全キューが空で誰も脱落していなければ終了
-			if allQueuesEmptyLocked(workerQueues, sharedQueue, fallbackQueue) && aliveCount <= 1 {
-				return seedChunk{}, false
-			}
-			// 全ワーカーのローカルキューが空＆共有キュー空＆フォールバック空なら完了
+		if runCtx.Err() != nil {
 			return seedChunk{}, false
 		}
+		if len(workerQueues[workerID]) > 0 {
+			ch := workerQueues[workerID][0]
+			workerQueues[workerID] = workerQueues[workerID][1:]
+			return ch, true
+		}
+		if len(sharedQueue) > 0 {
+			ch := sharedQueue[0]
+			sharedQueue = sharedQueue[1:]
+			return ch, true
+		}
+		if len(fallbackQueue) > 0 {
+			ch := fallbackQueue[0]
+			fallbackQueue = fallbackQueue[1:]
+			return ch, true
+		}
+		return seedChunk{}, false
 	}
 
 	// 3. 実行ループ（フェイルオーバー再試行あり）
@@ -454,7 +447,10 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 	for {
 		var wg sync.WaitGroup
 		for _, pw := range prepared {
-			if deadWorkers[pw.worker.ID()] {
+			queueMu.Lock()
+			isDead := deadWorkers[pw.worker.ID()]
+			queueMu.Unlock()
+			if isDead {
 				continue
 			}
 			wg.Add(1)
@@ -488,7 +484,6 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 						// 通信障害・ワーカークラッシュ → 脱落扱いにして残チャンクをフェイルオーバーキューへ
 						queueMu.Lock()
 						deadWorkers[wid] = true
-						aliveCount--
 						retrySeq++
 						ch.ID = fmt.Sprintf("retry-%04d", retrySeq)
 						fallbackQueue = append(fallbackQueue, ch)
@@ -500,7 +495,6 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 							}
 							delete(workerQueues, wid)
 						}
-						queueCond.Broadcast()
 						queueMu.Unlock()
 
 						progressMu.Lock()
@@ -686,18 +680,6 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 		Warnings:        finalSnap.Warnings,
 		Progress:        finalSnap,
 	}, retErr
-}
-
-func allQueuesEmptyLocked(workerQueues map[string][]seedChunk, sharedQueue, fallbackQueue []seedChunk) bool {
-	if len(sharedQueue) > 0 || len(fallbackQueue) > 0 {
-		return false
-	}
-	for _, q := range workerQueues {
-		if len(q) > 0 {
-			return false
-		}
-	}
-	return true
 }
 
 func lenMapSafe(mu *sync.Mutex, m map[uint64]domain.CaseResult) int {

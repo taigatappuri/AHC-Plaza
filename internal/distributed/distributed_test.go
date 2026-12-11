@@ -124,6 +124,7 @@ type fakeWorker struct {
 func (f *fakeWorker) ID() string           { return f.id }
 func (f *fakeWorker) Name() string         { return f.name }
 func (f *fakeWorker) IsLocal() bool        { return f.id == "local" }
+func (f *fakeWorker) ConfiguredThreads() int { return f.threads }
 func (f *fakeWorker) Threads() int         { return f.threads }
 func (f *fakeWorker) SpeedFactor() float64 { return f.speedFactor }
 func (f *fakeWorker) Prepare(ctx context.Context, bundle *RunBundle, opts WorkerRunOptions) (PrepareRunResponse, error) {
@@ -370,5 +371,56 @@ measure_time = true
 	}
 	if seenWorkers["local"] == 0 || seenWorkers["remote-1"] == 0 {
 		t.Fatalf("expected both local and remote-1 to run cases, got %+v", seenWorkers)
+	}
+}
+
+func TestAutoThreadsZeroPreservesWorkerDefaultThreads(t *testing.T) {
+	wsSrv, err := NewWorkerServer(WorkerServerOptions{
+		DataDir:        filepath.Join(t.TempDir(), "worker-data"),
+		Token:          "tok",
+		DefaultThreads: 6,
+		Version:        "test",
+	})
+	if err != nil {
+		t.Fatalf("NewWorkerServer: %v", err)
+	}
+	defer wsSrv.Close()
+	ts := httptest.NewServer(wsSrv.Handler())
+	defer ts.Close()
+
+	// Threads=0（自動）のノードを作成
+	node := WorkerNode{ID: "auto-node", Name: "auto-node", URL: ts.URL, Token: "tok", Threads: 0, Enabled: true}
+	client := NewWorkerClient(node, 1.0)
+	if client.ConfiguredThreads() != 0 {
+		t.Fatalf("expected ConfiguredThreads=0, got %d", client.ConfiguredThreads())
+	}
+
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "main.cpp")
+	src := []byte("int main(){return 0;}\n")
+	_ = os.WriteFile(srcPath, src, 0o644)
+	srcSum := sha256.Sum256(src)
+	srcHash := hex.EncodeToString(srcSum[:])
+
+	bundle := &RunBundle{
+		RunID:         "run-auto-threads",
+		SourceTarget:  "main.cpp",
+		SourcePath:    srcPath,
+		SourceHash:    srcHash,
+		SettingTOML:   "[test]\n",
+		SettingName:   "pahcer_config.toml",
+		InputBlobMap:  map[string]string{},
+		BlobPathBySHA: map[string]string{srcHash: srcPath},
+	}
+	opts := BuildWorkerRunOptions(client, 2000, false)
+	if opts.Threads != 0 {
+		t.Fatalf("expected BuildWorkerRunOptions to forward Threads=0, got %d", opts.Threads)
+	}
+	resp, err := client.Prepare(context.Background(), bundle, opts)
+	if err != nil {
+		t.Fatalf("Prepare failed: %v", err)
+	}
+	if resp.EffectiveThread != 6 || client.Threads() != 6 {
+		t.Fatalf("expected worker default threads=6, got resp=%d client=%d", resp.EffectiveThread, client.Threads())
 	}
 }

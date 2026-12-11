@@ -47,6 +47,7 @@ type Worker interface {
 	ID() string
 	Name() string
 	IsLocal() bool
+	ConfiguredThreads() int
 	Threads() int
 	SpeedFactor() float64
 	Prepare(ctx context.Context, bundle *RunBundle, opts WorkerRunOptions) (PrepareRunResponse, error)
@@ -85,6 +86,9 @@ func (c *WorkerClient) ID() string           { return c.Node.ID }
 func (c *WorkerClient) Name() string         { return c.Node.Name }
 func (c *WorkerClient) IsLocal() bool        { return false }
 func (c *WorkerClient) SpeedFactor() float64 { return c.Speed }
+func (c *WorkerClient) ConfiguredThreads() int {
+	return c.Node.Threads
+}
 func (c *WorkerClient) Threads() int {
 	if c.resolvedThr > 0 {
 		return c.resolvedThr
