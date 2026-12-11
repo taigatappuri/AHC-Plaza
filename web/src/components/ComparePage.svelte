@@ -2,8 +2,8 @@
   import { onMount } from 'svelte'
   import { errorMessage, requestJSON } from '../lib/api'
   import { comparisonCasesForResult } from '../lib/comparison-cases'
-  import { comparisonPairHint } from '../lib/comparison-runs'
-  import { formatScore, runLabel } from '../lib/formatters'
+  import { comparisonPairHint, hasRunScores, isComparableRun } from '../lib/comparison-runs'
+  import { formatScore, runLabel, statusLabel } from '../lib/formatters'
   import type { CaseResult, Comparison, DraftCondition, InputFeatureDefinition, Run, FeatureCondition, FeatureConditionOperator } from '../lib/types'
   import ComparisonHistogram from './ComparisonHistogram.svelte'
   import VisualizerPanel from './VisualizerPanel.svelte'
@@ -40,7 +40,10 @@
 
   const isReady = (condition: DraftCondition): condition is DraftCondition & { value: number } =>
     Boolean(condition.feature) && typeof condition.value === 'number' && Number.isFinite(condition.value)
-  const runOption = (run: Run) => `${runLabel(run.run_number, run.id)} · ${run.solver_path} · 平均 ${formatScore(run.average_score)}`
+  function runOption(run: Run) {
+    const score = hasRunScores(run) ? `平均 ${formatScore(run.average_score)}` : 'スコアなし'
+    return `${runLabel(run.run_number, run.id)} · ${statusLabel(run.status)} · ${score} · ${run.solver_path}`
+  }
   const featureOption = (feature: InputFeatureDefinition) => feature.kind === 'cpp'
     ? `${feature.name} · C++`
     : `${feature.name} · ${feature.line}:${feature.column}`
@@ -152,9 +155,9 @@
 
 <section class="compare-panel">
   <form class="compare-form" onsubmit={(event) => { event.preventDefault(); submit() }}>
-    <label class="run-picker run-a-picker"><span class="field-label run-label"><i aria-hidden="true">A</i>Run A</span><select bind:value={compareA} onchange={onInvalidate} aria-describedby={pairHint ? 'comparison-pair-hint' : undefined}><option value="">Runを選択</option>{#each runs as run}<option value={run.id}>{runOption(run)}</option>{/each}</select></label>
+    <label class="run-picker run-a-picker"><span class="field-label run-label"><i aria-hidden="true">A</i>Run A</span><select bind:value={compareA} onchange={onInvalidate} aria-describedby={pairHint ? 'comparison-pair-hint' : undefined}><option value="">Runを選択</option>{#each runs as run}<option value={run.id} disabled={!isComparableRun(run)}>{runOption(run)}</option>{/each}</select></label>
     <span class="versus">vs</span>
-    <label class="run-picker run-b-picker"><span class="field-label run-label"><i aria-hidden="true">B</i>Run B</span><select bind:value={compareB} onchange={onInvalidate} aria-describedby={pairHint ? 'comparison-pair-hint' : undefined}><option value="">Runを選択</option>{#each runs as run}<option value={run.id}>{runOption(run)}</option>{/each}</select></label>
+    <label class="run-picker run-b-picker"><span class="field-label run-label"><i aria-hidden="true">B</i>Run B</span><select bind:value={compareB} onchange={onInvalidate} aria-describedby={pairHint ? 'comparison-pair-hint' : undefined}><option value="">Runを選択</option>{#each runs as run}<option value={run.id} disabled={!isComparableRun(run)}>{runOption(run)}</option>{/each}</select></label>
     <button class="primary-action" type="submit" disabled={!runPair || !conditions.every(isReady) || loading}>{loading ? '比較中…' : '比較'}</button>
     {#if pairHint}<p class="pair-hint" id="comparison-pair-hint">{pairHint}</p>{/if}
   </form>

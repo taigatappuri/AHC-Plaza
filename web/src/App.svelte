@@ -9,12 +9,13 @@
   import SettingsPage from './components/SettingsPage.svelte'
   import TuningPage from './components/TuningPage.svelte'
   import WorkersPanel from './components/WorkersPanel.svelte'
-  import { errorMessage, requestJSON, requestText } from './lib/api'
+  import { errorMessage, HTTPError, requestJSON, requestText } from './lib/api'
   import { comparisonPairHint, selectComparisonRuns } from './lib/comparison-runs'
   import { shortId, statusLabel } from './lib/formatters'
   import type { CaseResult, Comparison, ConfigData, DraftCondition, InputGenerateRequest, InputGenerateResult, InputGenerator, InputFeatureDefinition, Run, RunProgress, RunStatistics, Tab, TabDefinition, FeatureCondition, FeatureData, WorkersState } from './lib/types'
 
   type RunDetailResponse = {
+    run: Run
     cases: CaseResult[]
     statistics: RunStatistics
     feature_data: FeatureData
@@ -72,6 +73,7 @@
   let comment = ''
   let compareA = ''
   let compareB = ''
+  let keepComparisonSelection = false
   $: if (activeTab !== 'compare' && (comparisonRequest || comparisonError)) invalidateComparison()
   let eventSource: EventSource | null = null
   let lastLogRefresh = 0
@@ -114,12 +116,24 @@
     ...configData.input_format.features.map((feature) => ({ name: feature.name, kind: 'cpp' as const, source: feature.source }))
   ] : []
 
-  async function loadRuns() {
+  async function loadRuns(keepIDs: string[] = activeTab === 'compare' && keepComparisonSelection ? [compareA, compareB] : []) {
     const request = ++runListRequest
     const latestRuns = await requestJSON<Run[]>(`/api/runs?include_tuning=${includeTuning}`)
+    // 一覧の上限より古いRunも、比較に使用中なら詳細から統計を補う。
+    for (const id of keepIDs) {
+      if (!id || latestRuns.some(run => run.id === id)) continue
+      try {
+        const { run, statistics } = await requestJSON<RunDetailResponse>(`/api/runs/${encodeURIComponent(id)}`)
+        latestRuns.push({ ...run, ...statistics })
+      } catch (error) {
+        if (!(error instanceof HTTPError && error.status === 404)) throw error
+      }
+    }
     if (request !== runListRequest) return
     runs = latestRuns
-    const { a, b } = selectComparisonRuns(runs, compareA, compareB)
+    const { a, b } = keepComparisonSelection
+      ? selectComparisonRuns(runs, compareA, compareB)
+      : selectComparisonRuns(runs)
     if (a !== compareA || b !== compareB) {
       invalidateComparison()
       compareA = a
@@ -138,13 +152,10 @@
   async function compareTuningRuns(a: string, b: string) {
     if (!a || !b || a === b) return
     includeTuning = true
-    await loadRuns()
-    for (const id of [a, b]) {
-      if (runs.some(run => run.id === id)) continue
-      const response = await requestJSON<{run: Run}>(`/api/runs/${encodeURIComponent(id)}`)
-      runs = [...runs, response.run]
-    }
+    await loadRuns([a, b])
     if (activeTab !== 'tuning') return
+    const hint = comparisonPairHint(runs, a, b)
+    if (hint) throw new Error(hint)
     compareConditions = []
     compareA = a
     compareB = b
@@ -407,9 +418,15 @@
     comparisonError = ''
   }
 
+  function editComparison() {
+    keepComparisonSelection = true
+    invalidateComparison()
+  }
+
   async function compareRuns(runA: string, runB: string, conditions: FeatureCondition[] = []) {
     invalidateComparison()
     if (comparisonPairHint(runs, runA, runB)) return
+    keepComparisonSelection = true
     const request = new AbortController()
     comparisonRequest = request
     try {
@@ -473,7 +490,7 @@
           <RunTable bind:query={runQuery} {runs} selectedRunId={selectedRun?.id ?? ''} onSelect={openRunDetail} />
         {/if}
       {:else if activeTab === 'compare'}
-        <ComparePage bind:compareA bind:compareB bind:conditions={compareConditions} {runs} {comparison} error={comparisonError} features={analysisFeatures} objective={configData?.project.objective ?? 'max'} loading={comparisonRequest !== null} onCompare={compareRuns} onInvalidate={invalidateComparison} onConfigureInputFormat={configureInputFormat} />
+        <ComparePage bind:compareA bind:compareB bind:conditions={compareConditions} {runs} {comparison} error={comparisonError} features={analysisFeatures} objective={configData?.project.objective ?? 'max'} loading={comparisonRequest !== null} onCompare={compareRuns} onInvalidate={editComparison} onConfigureInputFormat={configureInputFormat} />
       {:else if activeTab === 'settings'}
         <SettingsPage {configData} onSave={saveConfig} />
       {/if}
