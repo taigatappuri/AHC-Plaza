@@ -232,7 +232,7 @@ func (s *Server) handleWorkerSettings(w http.ResponseWriter, r *http.Request) {
 		cfg.Settings.DefaultScheduleMode = input.DefaultScheduleMode
 		cfg.Settings.IncludeLocal = input.IncludeLocal
 		cfg.Settings.TimeScaling = input.TimeScaling
-		cfg.Settings.LocalThreads = input.LocalThreads
+		cfg.SetLocalThreads(input.LocalThreads)
 		return nil
 	})
 	if writeErrorIf(w, http.StatusBadRequest, err) {
@@ -434,6 +434,7 @@ func (s *Server) updateWorker(w http.ResponseWriter, r *http.Request, workerID s
 			return distributed.ErrWorkerNotFound
 		}
 		n := &cfg.Workers[idx]
+		previous := *n
 		if input.Name != nil {
 			n.Name = strings.TrimSpace(*input.Name)
 		}
@@ -452,7 +453,12 @@ func (s *Server) updateWorker(w http.ResponseWriter, r *http.Request, workerID s
 		if input.Group != nil {
 			n.Group = strings.TrimSpace(*input.Group)
 		}
-		if input.SpeedFactor != nil {
+		targetChanged := n.URL != previous.URL || n.Threads != previous.Threads
+		if targetChanged {
+			n.ClearCalibration()
+		}
+		// 旧フォームは変更していない速度比も送信する。
+		if input.SpeedFactor != nil && (!targetChanged || *input.SpeedFactor != previous.SpeedFactor) {
 			n.SpeedFactor = *input.SpeedFactor
 		}
 		return nil

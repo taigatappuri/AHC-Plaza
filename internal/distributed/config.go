@@ -207,6 +207,29 @@ func (c *WorkersConfig) RegisterWorker(node WorkerNode) WorkerNode {
 	return node
 }
 
+// SetLocalThreads は負荷条件が変わった基準値と、そこから算出した速度比を無効にする。
+func (c *WorkersConfig) SetLocalThreads(threads int) {
+	if c.Settings.LocalThreads == threads {
+		return
+	}
+	for i := range c.Workers {
+		w := &c.Workers[i]
+		if c.Settings.LocalBenchmarkScore > 0 && w.BenchmarkScore > 0 && w.SpeedFactor == w.BenchmarkScore/c.Settings.LocalBenchmarkScore {
+			w.SpeedFactor = 0
+		}
+	}
+	c.Settings.LocalThreads = threads
+	c.Settings.LocalBenchmarkScore = 0
+	c.Settings.LocalBenchmarkAt = ""
+}
+
+func (w *WorkerNode) ClearCalibration() {
+	w.BenchmarkScore = 0
+	w.BenchmarkThreads = 0
+	w.BenchmarkAt = ""
+	w.SpeedFactor = 0
+}
+
 func (c *WorkersConfig) AddWorker(node WorkerNode) error {
 	for _, w := range c.Workers {
 		if w.URL == strings.TrimRight(strings.TrimSpace(node.URL), "/") {
@@ -248,6 +271,10 @@ func normalizeConfig(cfg *WorkersConfig) {
 	}
 	for i := range cfg.Workers {
 		w := &cfg.Workers[i]
+		// 旧版が並列数変更前の計測を保存している場合も実行に使用しない。
+		if w.Threads > 0 && w.BenchmarkThreads > 0 && w.Threads != w.BenchmarkThreads {
+			w.ClearCalibration()
+		}
 		w.ID = strings.TrimSpace(w.ID)
 		w.Name = strings.TrimSpace(w.Name)
 		w.URL = strings.TrimRight(strings.TrimSpace(w.URL), "/")

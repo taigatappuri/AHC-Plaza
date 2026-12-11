@@ -127,3 +127,41 @@ func TestCompareRenamedAndIdenticallyNamedWorkers(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerEditInvalidatesChangedCalibration(t *testing.T) {
+	for _, tc := range []struct {
+		name, body   string
+		wantScore    float64
+		wantSpeed    float64
+		wantMeasured bool
+	}{
+		{"名前のみ", `{"name":"renamed","url":"http://old/","threads":20,"speed_factor":2}`, 200, 2, true},
+		{"別ホスト", `{"url":"http://new","speed_factor":2}`, 0, 1, false},
+		{"並列数変更", `{"threads":1}`, 0, 1, false},
+		{"別ホストに新しい速度比を指定", `{"url":"http://new","speed_factor":1.5}`, 0, 1.5, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Server{WorkersConfig: filepath.Join(t.TempDir(), "workers.toml")}
+			cfg := distributed.DefaultWorkersConfig()
+			cfg.Settings.LocalBenchmarkScore = 100
+			cfg.Workers = []distributed.WorkerNode{{ID: "w", Name: "old", URL: "http://old", Threads: 20, BenchmarkThreads: 20, BenchmarkScore: 200, BenchmarkAt: "measured", SpeedFactor: 2}}
+			if _, err := distributed.SaveWorkersConfig(s.WorkersConfig, cfg); err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			s.updateWorker(rec, httptest.NewRequest(http.MethodPut, "/", bytes.NewBufferString(tc.body)), "w")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("PUT status=%d: %s", rec.Code, rec.Body.String())
+			}
+			saved, err := distributed.LoadWorkersConfig(s.WorkersConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := saved.Workers[0]
+			if w.BenchmarkScore != tc.wantScore || w.EffectiveSpeedFactor(100) != tc.wantSpeed ||
+				(w.BenchmarkAt != "") != tc.wantMeasured || (w.BenchmarkThreads != 0) != tc.wantMeasured {
+				t.Fatalf("更新後の計測値が不正: %+v", w)
+			}
+		})
+	}
+}
