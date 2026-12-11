@@ -1,0 +1,18 @@
+services:
+  ahc-plaza-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ahc-plaza-worker
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      - AHC_PLAZA_WORKER_LISTEN=0.0.0.0:9090
+      - AHC_PLAZA_WORKER_TOKEN=${AHC_PLAZA_WORKER_TOKEN:-}
+      - AHC_PLAZA_WORKER_THREADS=${AHC_PLAZA_WORKER_THREADS:-0}
+      - AHC_PLAZA_WORKER_DATA_DIR=/data
+    volumes:
+      - ahc-plaza-worker-data:/data
+
+volumes:
+  ahc-plaza-worker-data:

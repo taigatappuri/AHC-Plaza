@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -8,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -148,9 +150,11 @@ func executeWorkers(args []string) error {
 		fmt.Println(`Usage:
   ahc-plaza workers list
   ahc-plaza workers add <ahc-worker://...> | [--name <NAME> --url <URL> --token <TOKEN> --threads 0]
+  ahc-plaza workers setup <user@host> [--name <NAME>] [--worker-port 9090] [--mode auto|docker|native] [--threads 0]
   ahc-plaza workers test [worker-id]
   ahc-plaza workers benchmark [--local | worker-id]
-  ahc-plaza workers remove <worker-id>`)
+  ahc-plaza workers remove <worker-id>
+  ahc-plaza workers uninstall <worker-id> [--remove-data]`)
 		return nil
 	}
 	switch args[0] {
@@ -158,12 +162,16 @@ func executeWorkers(args []string) error {
 		return executeWorkersList()
 	case "add":
 		return executeWorkersAdd(args[1:])
+	case "setup":
+		return executeWorkersSetup(args[1:])
 	case "test":
 		return executeWorkersTest(args[1:])
 	case "benchmark":
 		return executeWorkersBenchmark(args[1:])
 	case "remove":
 		return executeWorkersRemove(args[1:])
+	case "uninstall":
+		return executeWorkersUninstall(args[1:])
 	default:
 		return &commandError{Code: 2, Err: fmt.Errorf("unknown workers subcommand: %s", args[0])}
 	}
@@ -254,6 +262,60 @@ func executeWorkersAdd(args []string) error {
 		return err
 	}
 	fmt.Printf("Added worker %s (%s)\n", node.Name, node.ID)
+	return nil
+}
+
+func executeWorkersSetup(args []string) error {
+	flags := flag.NewFlagSet("workers setup", flag.ContinueOnError)
+	name := flags.String("name", "", "worker display name")
+	sshPort := flags.Int("ssh-port", 0, "SSH port")
+	sshUser := flags.String("ssh-user", "", "SSH username")
+	sshKey := flags.String("ssh-key", "", "SSH private key path")
+	publicHost := flags.String("public-host", "", "public host/IP reachable over HTTP")
+	workerPort := flags.Int("worker-port", distributed.DefaultWorkerPort, "worker HTTP port")
+	mode := flags.String("mode", "auto", "auto, docker, or native")
+	dockerImage := flags.String("docker-image", "", "optional Docker image to pull")
+	containerName := flags.String("container-name", distributed.DefaultContainerName, "Docker container name")
+	threads := flags.Int("threads", 0, "worker threads (0=auto)")
+	group := flags.String("group", "", "optional group label")
+	noBench := flags.Bool("no-benchmark", false, "skip initial benchmark")
+	if err := flags.Parse(args); err != nil {
+		return &commandError{Code: 2, Err: err}
+	}
+	if flags.NArg() < 1 {
+		return &commandError{Code: 2, Err: errors.New("接続先（例: user@host）を指定してください")}
+	}
+	runBench := !*noBench
+	res, err := distributed.ProvisionRemoteWorker(context.Background(), distributed.ProvisionRequest{
+		Target:        flags.Arg(0),
+		Name:          *name,
+		SSHPort:       *sshPort,
+		SSHUser:       *sshUser,
+		SSHKeyPath:    *sshKey,
+		PublicHost:    *publicHost,
+		WorkerPort:    *workerPort,
+		Mode:          *mode,
+		DockerImage:   *dockerImage,
+		ContainerName: *containerName,
+		Threads:       *threads,
+		Group:         *group,
+		RunBenchmark:  &runBench,
+	}, ttyCredentialProvider{}, func(line string) {
+		fmt.Println("  " + line)
+	})
+	if err != nil {
+		return err
+	}
+	cfg, err := distributed.LoadWorkersConfig("")
+	if err != nil {
+		return err
+	}
+	cfg.Workers = append(cfg.Workers, res.Node)
+	cfg.RecalculateSpeedFactors()
+	if _, err := distributed.SaveWorkersConfig("", cfg); err != nil {
+		return err
+	}
+	fmt.Printf("Setup complete! Registered worker %s (%s) at %s\n", res.Node.Name, res.Node.ID, res.Node.URL)
 	return nil
 }
 
@@ -354,4 +416,80 @@ func executeWorkersRemove(args []string) error {
 	}
 	fmt.Printf("Removed worker %s (%s) from local config.\n", removed.Name, removed.ID)
 	return nil
+}
+
+func executeWorkersUninstall(args []string) error {
+	flags := flag.NewFlagSet("workers uninstall", flag.ContinueOnError)
+	removeData := flags.Bool("remove-data", false, "also remove worker cache volume/directory")
+	if err := flags.Parse(args); err != nil {
+		return &commandError{Code: 2, Err: err}
+	}
+	if flags.NArg() < 1 {
+		return &commandError{Code: 2, Err: errors.New("worker-id を指定してください")}
+	}
+	cfg, err := distributed.LoadWorkersConfig("")
+	if err != nil {
+		return err
+	}
+	node, idx, ok := cfg.FindNode(flags.Arg(0))
+	if !ok {
+		return fmt.Errorf("ワーカーが見つかりません: %s", flags.Arg(0))
+	}
+	if err := distributed.UninstallRemoteWorker(context.Background(), node, distributed.UninstallRequest{RemoveData: *removeData}, ttyCredentialProvider{}, func(line string) {
+		fmt.Println("  " + line)
+	}); err != nil {
+		return err
+	}
+	cfg.Workers = append(cfg.Workers[:idx], cfg.Workers[idx+1:]...)
+	if _, err := distributed.SaveWorkersConfig("", cfg); err != nil {
+		return err
+	}
+	fmt.Printf("Uninstalled and removed worker %s (%s).\n", node.Name, node.ID)
+	return nil
+}
+
+type ttyCredentialProvider struct{}
+
+func (ttyCredentialProvider) RequestSSHPassword(ctx context.Context, prompt string) (string, error) {
+	return promptSecret(prompt)
+}
+
+func (ttyCredentialProvider) RequestSudoPassword(ctx context.Context, prompt string) (string, error) {
+	return promptSecret(prompt)
+}
+
+func promptSecret(prompt string) (string, error) {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: ", prompt)
+		reader := bufio.NewReader(os.Stdin)
+		line, readErr := reader.ReadString('\n')
+		if readErr != nil {
+			return "", readErr
+		}
+		return strings.TrimRight(line, "\r\n"), nil
+	}
+	defer tty.Close()
+	fmt.Fprintf(tty, "%s: ", prompt)
+	_ = setTTYEcho(tty, false)
+	defer func() {
+		_ = setTTYEcho(tty, true)
+		fmt.Fprintln(tty)
+	}()
+	reader := bufio.NewReader(tty)
+	line, readErr := reader.ReadString('\n')
+	if readErr != nil {
+		return "", readErr
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+func setTTYEcho(tty *os.File, enable bool) error {
+	arg := "-echo"
+	if enable {
+		arg = "echo"
+	}
+	cmd := exec.Command("stty", arg)
+	cmd.Stdin = tty
+	return cmd.Run()
 }

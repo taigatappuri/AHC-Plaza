@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/taigatappuri/AHC-Plaza/internal/config"
+	"github.com/taigatappuri/AHC-Plaza/internal/distributed"
 	"github.com/taigatappuri/AHC-Plaza/internal/project"
 	"github.com/taigatappuri/AHC-Plaza/internal/server"
 	"github.com/taigatappuri/AHC-Plaza/internal/tuning"
@@ -27,6 +28,9 @@ import (
 var version = "0.1.0-dev"
 
 func main() {
+	if distributed.HandleAskpassIfInvoked() {
+		return
+	}
 	if err := execute(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		var commandErr *commandError
@@ -308,7 +312,7 @@ func printUsage() {
   ahc-plaza run [OPTIONS]
   ahc-plaza gui [OPTIONS]
   ahc-plaza worker [serve|clean] [OPTIONS]
-  ahc-plaza workers [list|add|test|benchmark|remove] [OPTIONS]
+  ahc-plaza workers [list|add|setup|test|benchmark|remove|uninstall] [OPTIONS]
   ahc-plaza update
   ahc-plaza uninstall [--install-dir <DIR>]
   ahc-plaza --version`)

@@ -1,3 +1,840 @@
 package distributed
 
-const DefaultWorkerPort = 9090
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	AskpassEnvMode = "AHC_PLAZA_ASKPASS_MODE"
+	AskpassEnvFile = "AHC_PLAZA_ASKPASS_FILE"
+
+	DefaultWorkerPort      = 9090
+	DefaultContainerName   = "ahc-plaza-worker"
+	DefaultWorkerImageName = "ahc-plaza-worker:local"
+	DefaultVolumeName      = "ahc-plaza-worker-data"
+)
+
+// HandleAskpassIfInvoked は OpenSSH の SSH_ASKPASS として自身が開かれた場合にパスワードを出力します。
+// main() の先頭で呼び出します。
+func HandleAskpassIfInvoked() bool {
+	if os.Getenv(AskpassEnvMode) != "1" {
+		return false
+	}
+	path := os.Getenv(AskpassEnvFile)
+	if path == "" {
+		os.Exit(1)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		os.Exit(1)
+	}
+	_, _ = os.Stdout.Write(content)
+	os.Exit(0)
+	return true
+}
+
+// CredentialProvider は SSH / sudo でパスワードが必要になったときに呼び出されます。
+type CredentialProvider interface {
+	RequestSSHPassword(ctx context.Context, prompt string) (string, error)
+	RequestSudoPassword(ctx context.Context, prompt string) (string, error)
+}
+
+// ProvisionRequest は SSH 経由での自動セットアップ要求です。
+type ProvisionRequest struct {
+	Target        string `json:"target"`                   // user@host または ~/.ssh/config エイリアス
+	Name          string `json:"name,omitempty"`           // 表示名（省略時はホスト名）
+	SSHPort       int    `json:"ssh_port,omitempty"`       // 省略時は ssh 設定既定
+	SSHUser       string `json:"ssh_user,omitempty"`       // 省略時は target または ssh 設定既定
+	SSHKeyPath    string `json:"ssh_key_path,omitempty"`   // 任意
+	PublicHost    string `json:"public_host,omitempty"`    // HTTP 接続先ホスト（省略時は自動解決）
+	WorkerPort    int    `json:"worker_port,omitempty"`    // デフォルト 9090
+	Mode          string `json:"mode,omitempty"`           // "auto", "docker", "native"
+	DockerImage   string `json:"docker_image,omitempty"`   // 任意（例: ghcr.io/...）
+	ContainerName string `json:"container_name,omitempty"` // デフォルト ahc-plaza-worker
+	Threads       int    `json:"threads,omitempty"`        // 0 = ワーカー自動
+	Group         string `json:"group,omitempty"`
+	Token         string `json:"token,omitempty"`          // 空なら自動生成
+	BinaryPath    string `json:"binary_path,omitempty"`    // 転送バイナリ上書き
+	RunBenchmark  *bool  `json:"run_benchmark,omitempty"`  // デフォルト true
+}
+
+// ProvisionResult は自動セットアップの結果です。
+type ProvisionResult struct {
+	Node      WorkerNode         `json:"node"`
+	Health    HealthResponse     `json:"health"`
+	Benchmark *BenchmarkResponse `json:"benchmark,omitempty"`
+}
+
+// UninstallRequest はリモートワーカーの停止・削除要求です。
+type UninstallRequest struct {
+	RemoveData bool `json:"remove_data"`
+}
+
+type remoteProbe struct {
+	OS            string
+	Arch          string
+	GoArch        string
+	NumCPU        int
+	HasDocker     bool
+	DockerNoSudo  bool
+	DockerSudoNoP bool
+	HasSudo       bool
+	HasGXX        bool
+	HasCargo      bool
+	HasPahcer     bool
+	HasSystemdUsr bool
+}
+
+type sshSession struct {
+	target      string
+	port        int
+	user        string
+	keyPath     string
+	selfBinary  string
+	sshPassword string
+	sudoPass    string
+	creds       CredentialProvider
+	log         func(string)
+}
+
+func (s *sshSession) baseArgs(batchMode bool) []string {
+	args := []string{
+		"-o", "ConnectTimeout=12",
+		"-o", "ServerAliveInterval=15",
+		"-o", "StrictHostKeyChecking=accept-new",
+	}
+	if batchMode {
+		args = append(args, "-o", "BatchMode=yes")
+	} else {
+		args = append(args, "-o", "NumberOfPasswordPrompts=1")
+	}
+	if s.port > 0 {
+		args = append(args, "-p", strconv.Itoa(s.port))
+	}
+	if s.user != "" && !strings.Contains(s.target, "@") {
+		args = append(args, "-l", s.user)
+	}
+	if s.keyPath != "" {
+		args = append(args, "-i", s.keyPath)
+	}
+	return args
+}
+
+// resolvePublicHost は ssh -G を使って ~/.ssh/config の HostName を解決します。
+func (s *sshSession) resolvePublicHost() string {
+	host := s.target
+	if idx := strings.LastIndex(host, "@"); idx >= 0 {
+		host = host[idx+1:]
+	}
+	args := append([]string{"-G"}, s.baseArgs(true)...)
+	args = append(args, s.target)
+	out, err := exec.Command("ssh", args...).Output()
+	if err == nil {
+		for _, line := range strings.Split(string(out), "\n") {
+			if strings.HasPrefix(line, "hostname ") {
+				resolved := strings.TrimSpace(strings.TrimPrefix(line, "hostname "))
+				if resolved != "" {
+					return resolved
+				}
+			}
+		}
+	}
+	return host
+}
+
+func (s *sshSession) run(ctx context.Context, remoteCmd string, stdin io.Reader) (string, string, error) {
+	// まず現在の認証情報（最初は BatchMode=yes）で試行
+	stdout, stderr, err := s.runOnce(ctx, remoteCmd, stdin, s.sshPassword == "")
+	if err == nil {
+		return stdout, stderr, nil
+	}
+	if !isSSHAuthError(stderr) || s.creds == nil {
+		return stdout, stderr, err
+	}
+	// stdin が消費されている場合は再試行不可なので呼び出し側が先に認証を確立する想定
+	if stdin != nil {
+		return stdout, stderr, err
+	}
+	prompt := fmt.Sprintf("SSH パスワード（または鍵パスフレーズ）を入力してください (%s)", s.target)
+	pw, credErr := s.creds.RequestSSHPassword(ctx, prompt)
+	if credErr != nil {
+		return stdout, stderr, credErr
+	}
+	s.sshPassword = pw
+	return s.runOnce(ctx, remoteCmd, nil, false)
+}
+
+func (s *sshSession) runOnce(ctx context.Context, remoteCmd string, stdin io.Reader, batchMode bool) (string, string, error) {
+	args := s.baseArgs(batchMode)
+	args = append(args, s.target, remoteCmd)
+	cmd := exec.CommandContext(ctx, "ssh", args...)
+	cmd.Stdin = stdin
+
+	var tmpDir string
+	if !batchMode && s.sshPassword != "" {
+		var err error
+		tmpDir, err = os.MkdirTemp("", "ahc-askpass-*")
+		if err != nil {
+			return "", "", err
+		}
+		defer os.RemoveAll(tmpDir)
+		_ = os.Chmod(tmpDir, 0o700)
+		pwFile := filepath.Join(tmpDir, "secret")
+		if err := os.WriteFile(pwFile, []byte(s.sshPassword), 0o600); err != nil {
+			return "", "", err
+		}
+		env := filterEnv(os.Environ(), "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "DISPLAY", AskpassEnvMode, AskpassEnvFile)
+		env = append(env,
+			"DISPLAY=none",
+			"SSH_ASKPASS="+s.selfBinary,
+			"SSH_ASKPASS_REQUIRE=force",
+			AskpassEnvMode+"=1",
+			AskpassEnvFile+"="+pwFile,
+		)
+		cmd.Env = env
+	}
+
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	return outBuf.String(), errBuf.String(), err
+}
+
+// runSudo は sudo 経由でリモートコマンドを実行します（必要なら sudo パスワードを要求）。
+func (s *sshSession) runSudo(ctx context.Context, cmdBody string) (string, string, error) {
+	if s.sudoPass == "" {
+		stdout, stderr, err := s.run(ctx, "sudo -n sh -c "+shellQuote(cmdBody), nil)
+		if err == nil {
+			return stdout, stderr, nil
+		}
+		if !isSudoPasswordError(stderr) || s.creds == nil {
+			return stdout, stderr, err
+		}
+		pw, credErr := s.creds.RequestSudoPassword(ctx, fmt.Sprintf("リモート側 (%s) の sudo パスワードを入力してください", s.target))
+		if credErr != nil {
+			return stdout, stderr, credErr
+		}
+		s.sudoPass = pw
+	}
+	// パスワードは stdin で sudo -S -p '' に渡す（コマンドライン・ps に出ない）
+	remote := "sudo -S -p '' sh -c " + shellQuote(cmdBody)
+	return s.runOnce(ctx, remote, strings.NewReader(s.sudoPass+"\n"), s.sshPassword == "")
+}
+
+func (s *sshSession) uploadFile(ctx context.Context, localPath, remotePath string, mode string) error {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	remoteDir := filepath.ToSlash(filepath.Dir(remotePath))
+	remoteCmd := fmt.Sprintf("mkdir -p %s && cat > %s && chmod %s %s",
+		shellQuote(remoteDir), shellQuote(remotePath), mode, shellQuote(remotePath))
+	_, stderr, err := s.runOnce(ctx, remoteCmd, f, s.sshPassword == "")
+	if err != nil {
+		return fmt.Errorf("ファイル転送失敗 (%s): %w (%s)", remotePath, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+func (s *sshSession) uploadBytes(ctx context.Context, data []byte, remotePath, mode string) error {
+	remoteDir := filepath.ToSlash(filepath.Dir(remotePath))
+	remoteCmd := fmt.Sprintf("mkdir -p %s && cat > %s && chmod %s %s",
+		shellQuote(remoteDir), shellQuote(remotePath), mode, shellQuote(remotePath))
+	_, stderr, err := s.runOnce(ctx, remoteCmd, bytes.NewReader(data), s.sshPassword == "")
+	if err != nil {
+		return fmt.Errorf("データ転送失敗 (%s): %w (%s)", remotePath, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+func isSSHAuthError(stderr string) bool {
+	low := strings.ToLower(stderr)
+	return strings.Contains(low, "permission denied") ||
+		strings.Contains(low, "authentication failed") ||
+		strings.Contains(low, "passphrase") ||
+		strings.Contains(low, "password")
+}
+
+func isSudoPasswordError(stderr string) bool {
+	low := strings.ToLower(stderr)
+	return strings.Contains(low, "password is required") ||
+		strings.Contains(low, "a terminal is required") ||
+		strings.Contains(low, "sorry, try again") ||
+		strings.Contains(low, "incorrect password")
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func filterEnv(env []string, dropKeys ...string) []string {
+	drop := make(map[string]bool, len(dropKeys))
+	for _, k := range dropKeys {
+		drop[k] = true
+	}
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		key, _, _ := strings.Cut(kv, "=")
+		if !drop[key] {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// ProvisionRemoteWorker は SSH 経由でリモート計算資源を診断・セットアップ・疎通確認・ベンチマークします。
+func ProvisionRemoteWorker(ctx context.Context, req ProvisionRequest, creds CredentialProvider, onLog func(string)) (ProvisionResult, error) {
+	logf := func(format string, args ...any) {
+		if onLog != nil {
+			onLog(fmt.Sprintf(format, args...))
+		}
+	}
+	target := strings.TrimSpace(req.Target)
+	if target == "" {
+		return ProvisionResult{}, errors.New("接続先（target）は必須です")
+	}
+	if _, err := exec.LookPath("ssh"); err != nil {
+		return ProvisionResult{}, errors.New("ssh コマンドが見つかりません")
+	}
+	selfBin, err := os.Executable()
+	if err != nil {
+		return ProvisionResult{}, fmt.Errorf("実行バイナリパスを取得できません: %w", err)
+	}
+
+	workerPort := req.WorkerPort
+	if workerPort <= 0 {
+		workerPort = DefaultWorkerPort
+	}
+	if workerPort < 1 || workerPort > 65535 {
+		return ProvisionResult{}, fmt.Errorf("worker_port が不正です: %d", workerPort)
+	}
+	containerName := strings.TrimSpace(req.ContainerName)
+	if containerName == "" {
+		containerName = DefaultContainerName
+	}
+	if !safeIDPattern.MatchString(containerName) {
+		return ProvisionResult{}, fmt.Errorf("container_name が不正です: %q", containerName)
+	}
+	mode := strings.TrimSpace(req.Mode)
+	if mode == "" {
+		mode = "auto"
+	}
+	if mode != "auto" && mode != DeployModeDocker && mode != DeployModeNative {
+		return ProvisionResult{}, fmt.Errorf("mode は auto / docker / native のいずれかにしてください: %q", mode)
+	}
+
+	sess := &sshSession{
+		target:     target,
+		port:       req.SSHPort,
+		user:       strings.TrimSpace(req.SSHUser),
+		keyPath:    strings.TrimSpace(req.SSHKeyPath),
+		selfBinary: selfBin,
+		creds:      creds,
+		log:        onLog,
+	}
+
+	// 1. SSH 接続＆リモート環境診断
+	logf("SSH 接続してリモート環境を診断しています (%s)...", target)
+	probe, err := probeRemoteHost(ctx, sess)
+	if err != nil {
+		return ProvisionResult{}, err
+	}
+	logf("診断完了: %s/%s (%d cores), docker=%v, g++=%v, cargo=%v, pahcer=%v",
+		probe.OS, probe.GoArch, probe.NumCPU, probe.HasDocker, probe.HasGXX, probe.HasCargo, probe.HasPahcer)
+
+	if probe.OS != "linux" {
+		return ProvisionResult{}, fmt.Errorf("現在は Linux リモートホストのみ自動セットアップに対応しています (検出: %s)", probe.OS)
+	}
+	if probe.GoArch != "amd64" && probe.GoArch != "arm64" {
+		return ProvisionResult{}, fmt.Errorf("未対応の CPU アーキテクチャです: %s", probe.Arch)
+	}
+
+	// 2. デプロイ方式決定
+	deployMode := mode
+	if deployMode == "auto" {
+		if probe.HasDocker {
+			deployMode = DeployModeDocker
+		} else {
+			deployMode = DeployModeNative
+		}
+	}
+	if deployMode == DeployModeDocker && !probe.HasDocker {
+		return ProvisionResult{}, errors.New("リモートに docker が見つかりません（ネイティブモードを選ぶか docker をインストールしてください）")
+	}
+	if deployMode == DeployModeNative && (!probe.HasGXX || !probe.HasPahcer) {
+		return ProvisionResult{}, fmt.Errorf("ネイティブモードにはリモート側の g++ と pahcer が必要です (g++=%v, pahcer=%v, cargo=%v)",
+			probe.HasGXX, probe.HasPahcer, probe.HasCargo)
+	}
+
+	// 3. 認証トークン準備
+	token := strings.TrimSpace(req.Token)
+	if token == "" {
+		token, err = GenerateToken()
+		if err != nil {
+			return ProvisionResult{}, err
+		}
+	}
+
+	// 4. セットアップ実行
+	switch deployMode {
+	case DeployModeDocker:
+		if err := deployDockerWorker(ctx, sess, probe, req, containerName, workerPort, token, logf); err != nil {
+			return ProvisionResult{}, err
+		}
+	case DeployModeNative:
+		if err := deployNativeWorker(ctx, sess, probe, req, workerPort, token, logf); err != nil {
+			return ProvisionResult{}, err
+		}
+	}
+
+	// 5. HTTP 疎通テスト
+	publicHost := strings.TrimSpace(req.PublicHost)
+	if publicHost == "" {
+		publicHost = sess.resolvePublicHost()
+	}
+	endpointURL := "http://" + net.JoinHostPort(publicHost, strconv.Itoa(workerPort))
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = publicHost
+	}
+
+	node := WorkerNode{
+		ID:            GenerateNodeID(name),
+		Name:          name,
+		URL:           endpointURL,
+		Token:         token,
+		Threads:       req.Threads,
+		Enabled:       true,
+		Group:         strings.TrimSpace(req.Group),
+		SSHHost:       target,
+		SSHPort:       req.SSHPort,
+		SSHUser:       strings.TrimSpace(req.SSHUser),
+		SSHKeyPath:    strings.TrimSpace(req.SSHKeyPath),
+		DeployMode:    deployMode,
+		ContainerName: containerName,
+	}
+	if deployMode == DeployModeNative {
+		node.ContainerName = ""
+	}
+
+	logf("ワーカーへの HTTP 接続を確認しています (%s)...", endpointURL)
+	client := NewWorkerClient(node, 1.0)
+	var health HealthResponse
+	var lastErr error
+	for attempt := 0; attempt < 15; attempt++ {
+		if ctx.Err() != nil {
+			return ProvisionResult{}, ctx.Err()
+		}
+		health, lastErr = client.Health(ctx)
+		if lastErr == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ProvisionResult{}, ctx.Err()
+		case <-time.After(1 * time.Second):
+		}
+	}
+	if lastErr != nil {
+		return ProvisionResult{}, fmt.Errorf("ワーカー起動後の HTTP 疎通確認に失敗しました (%s): %w（ファイアウォールでポート %d が閉じている可能性があります）", endpointURL, lastErr, workerPort)
+	}
+	logf("HTTP 疎通確認 OK: %s/%s, %d cores, pahcer=%v, g++=%v, cargo=%v",
+		health.OS, health.Arch, health.NumCPU, health.HasPahcer, health.HasGXX, health.HasCargo)
+
+	res := ProvisionResult{Node: node, Health: health}
+
+	// 6. 並列ベンチマーク計測（デフォルト ON）
+	runBench := true
+	if req.RunBenchmark != nil {
+		runBench = *req.RunBenchmark
+	}
+	if runBench {
+		benchThreads := node.Threads
+		if benchThreads <= 0 {
+			benchThreads = health.DefaultThreads
+		}
+		logf("並列実効ベンチマークを実行しています (threads=%d)...", benchThreads)
+		if bench, err := client.Benchmark(ctx, benchThreads); err == nil {
+			res.Benchmark = &bench
+			res.Node.BenchmarkScore = bench.Score
+			res.Node.BenchmarkThreads = bench.Threads
+			res.Node.BenchmarkAt = nowRFC3339()
+			logf("ベンチマーク完了: score=%.1f (%s, %dms)", bench.Score, bench.Method, bench.DurationMS)
+		} else {
+			logf("ベンチマークをスキップしました: %v", err)
+		}
+	}
+	return res, nil
+}
+
+func probeRemoteHost(ctx context.Context, sess *sshSession) (remoteProbe, error) {
+	script := `
+printf 'OS=%s\n' "$(uname -s | tr '[:upper:]' '[:lower:]')"
+printf 'ARCH=%s\n' "$(uname -m)"
+printf 'CPU=%s\n' "$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+printf 'HAS_DOCKER=%s\n' "$(command -v docker >/dev/null 2>&1 && echo 1 || echo 0)"
+printf 'DOCKER_NOSUDO=%s\n' "$(docker info >/dev/null 2>&1 && echo 1 || echo 0)"
+printf 'HAS_SUDO=%s\n' "$(command -v sudo >/dev/null 2>&1 && echo 1 || echo 0)"
+printf 'DOCKER_SUDONOP=%s\n' "$(sudo -n docker info >/dev/null 2>&1 && echo 1 || echo 0)"
+printf 'HAS_GXX=%s\n' "$(command -v g++ >/dev/null 2>&1 && echo 1 || echo 0)"
+printf 'HAS_CARGO=%s\n' "$(command -v cargo >/dev/null 2>&1 && echo 1 || echo 0)"
+printf 'HAS_PAHCER=%s\n' "$(command -v pahcer >/dev/null 2>&1 && echo 1 || echo 0)"
+printf 'HAS_SYSTEMD=%s\n' "$(systemctl --user status >/dev/null 2>&1 && echo 1 || echo 0)"
+`
+	stdout, stderr, err := sess.run(ctx, "sh -c "+shellQuote(script), nil)
+	if err != nil {
+		return remoteProbe{}, fmt.Errorf("SSH 診断に失敗しました: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	kv := map[string]string{}
+	for _, line := range strings.Split(stdout, "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
+			kv[k] = v
+		}
+	}
+	cpu, _ := strconv.Atoi(kv["CPU"])
+	if cpu < 1 {
+		cpu = 1
+	}
+	return remoteProbe{
+		OS:            kv["OS"],
+		Arch:          kv["ARCH"],
+		GoArch:        normalizeArch(kv["ARCH"]),
+		NumCPU:        cpu,
+		HasDocker:     kv["HAS_DOCKER"] == "1",
+		DockerNoSudo:  kv["DOCKER_NOSUDO"] == "1",
+		DockerSudoNoP: kv["DOCKER_SUDONOP"] == "1",
+		HasSudo:       kv["HAS_SUDO"] == "1",
+		HasGXX:        kv["HAS_GXX"] == "1",
+		HasCargo:      kv["HAS_CARGO"] == "1",
+		HasPahcer:     kv["HAS_PAHCER"] == "1",
+		HasSystemdUsr: kv["HAS_SYSTEMD"] == "1",
+	}, nil
+}
+
+func normalizeArch(arch string) string {
+	switch strings.ToLower(strings.TrimSpace(arch)) {
+	case "x86_64", "amd64":
+		return "amd64"
+	case "aarch64", "arm64":
+		return "arm64"
+	default:
+		return arch
+	}
+}
+
+func resolveTransferBinary(ctx context.Context, explicitPath, targetGoArch string, logf func(string, ...any)) (string, func(), error) {
+	if explicitPath != "" {
+		if _, err := os.Stat(explicitPath); err != nil {
+			return "", func() {}, fmt.Errorf("指定バイナリが見つかりません: %w", err)
+		}
+		return explicitPath, func() {}, nil
+	}
+	if runtime.GOOS == "linux" && runtime.GOARCH == targetGoArch {
+		self, err := os.Executable()
+		if err != nil {
+			return "", func() {}, err
+		}
+		return self, func() {}, nil
+	}
+	// 異アーキテクチャ時は Go ツールチェインがローカルにあれば軽量ワーカーバイナリをクロスビルド
+	if _, err := exec.LookPath("go"); err == nil {
+		if wd, err := os.Getwd(); err == nil {
+			if _, statErr := os.Stat(filepath.Join(wd, "cmd", "ahc-plaza", "main.go")); statErr == nil {
+				tmpDir, err := os.MkdirTemp("", "ahc-plaza-xbuild-*")
+				if err != nil {
+					return "", func() {}, err
+				}
+				outBin := filepath.Join(tmpDir, "ahc-plaza")
+				logf("リモート向け (%s) にバイナリをクロスビルドしています...", targetGoArch)
+				cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", outBin, "./cmd/ahc-plaza")
+				cmd.Dir = wd
+				cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+targetGoArch)
+				if out, buildErr := cmd.CombinedOutput(); buildErr == nil {
+					return outBin, func() { _ = os.RemoveAll(tmpDir) }, nil
+				} else {
+					_ = os.RemoveAll(tmpDir)
+					return "", func() {}, fmt.Errorf("クロスビルドに失敗しました: %w (%s)", buildErr, strings.TrimSpace(string(out)))
+				}
+			}
+		}
+	}
+	return "", func() {}, fmt.Errorf("ローカル(%s/%s)とリモート(linux/%s)のアーキテクチャが異なります。binary_path で linux/%s 用バイナリを指定してください",
+		runtime.GOOS, runtime.GOARCH, targetGoArch, targetGoArch)
+}
+
+func runDockerCommand(ctx context.Context, sess *sshSession, probe remoteProbe, cmd string) (string, string, error) {
+	if probe.DockerNoSudo {
+		return sess.run(ctx, cmd, nil)
+	}
+	if probe.HasSudo {
+		return sess.runSudo(ctx, cmd)
+	}
+	return sess.run(ctx, cmd, nil)
+}
+
+func deployDockerWorker(ctx context.Context, sess *sshSession, probe remoteProbe, req ProvisionRequest, containerName string, workerPort int, token string, logf func(string, ...any)) error {
+	image := strings.TrimSpace(req.DockerImage)
+	if image != "" {
+		logf("Docker イメージを取得しています: %s", image)
+		if _, stderr, err := runDockerCommand(ctx, sess, probe, "docker pull "+shellQuote(image)); err != nil {
+			return fmt.Errorf("docker pull に失敗しました: %w (%s)", err, strings.TrimSpace(stderr))
+		}
+	} else {
+		image = DefaultWorkerImageName
+		binPath, cleanupBin, err := resolveTransferBinary(ctx, req.BinaryPath, probe.GoArch, logf)
+		if err != nil {
+			return err
+		}
+		defer cleanupBin()
+
+		buildDir := "/tmp/ahc-plaza-worker-build-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		defer func() {
+			_, _, _ = sess.run(context.Background(), "rm -rf "+shellQuote(buildDir), nil)
+		}()
+		logf("リモートへ Dockerfile とバイナリを転送しています...")
+		if err := sess.uploadBytes(ctx, []byte(EmbeddedWorkerDockerfile), buildDir+"/Dockerfile", "0644"); err != nil {
+			return err
+		}
+		if err := sess.uploadFile(ctx, binPath, buildDir+"/ahc-plaza", "0755"); err != nil {
+			return err
+		}
+		logf("リモートで Docker イメージをビルドしています（初回は数分かかります）...")
+		buildCmd := fmt.Sprintf("docker build -t %s %s", shellQuote(image), shellQuote(buildDir))
+		if _, stderr, err := runDockerCommand(ctx, sess, probe, buildCmd); err != nil {
+			return fmt.Errorf("docker build に失敗しました: %w (%s)", err, strings.TrimSpace(stderr))
+		}
+	}
+
+	logf("ワーカーコンテナを起動しています (%s, port=%d)...", containerName, workerPort)
+	listenAddr := fmt.Sprintf("0.0.0.0:%d", workerPort)
+	startCmd := fmt.Sprintf(
+		"docker rm -f %s >/dev/null 2>&1 || true; docker run -d --name %s --restart unless-stopped --network host -v %s:/data -e AHC_PLAZA_WORKER_LISTEN=%s -e AHC_PLAZA_WORKER_TOKEN=%s -e AHC_PLAZA_WORKER_THREADS=%d %s",
+		shellQuote(containerName),
+		shellQuote(containerName),
+		shellQuote(DefaultVolumeName),
+		shellQuote(listenAddr),
+		shellQuote(token),
+		req.Threads,
+		shellQuote(image),
+	)
+	if _, stderr, err := runDockerCommand(ctx, sess, probe, startCmd); err != nil {
+		return fmt.Errorf("docker run に失敗しました: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+func deployNativeWorker(ctx context.Context, sess *sshSession, probe remoteProbe, req ProvisionRequest, workerPort int, token string, logf func(string, ...any)) error {
+	binPath, cleanupBin, err := resolveTransferBinary(ctx, req.BinaryPath, probe.GoArch, logf)
+	if err != nil {
+		return err
+	}
+	defer cleanupBin()
+
+	stdout, stderr, homeErr := sess.run(ctx, "printf '%s' \"$HOME\"", nil)
+	home := strings.TrimSpace(stdout)
+	if homeErr != nil || home == "" {
+		return fmt.Errorf("リモートの HOME ディレクトリを取得できません: %w (%s)", homeErr, strings.TrimSpace(stderr))
+	}
+	logf("リモートへ ahc-plaza バイナリを転送しています (%s/.local/bin/ahc-plaza)...", home)
+	if err := sess.uploadFile(ctx, binPath, home+"/.local/bin/ahc-plaza", "0755"); err != nil {
+		return err
+	}
+	return startNativeService(ctx, sess, probe, home, workerPort, req.Threads, token, logf)
+}
+
+func startNativeService(ctx context.Context, sess *sshSession, probe remoteProbe, home string, workerPort, threads int, token string, logf func(string, ...any)) error {
+	dataDir := home + "/.local/share/ahc-plaza-worker"
+	if err := sess.uploadBytes(ctx, []byte(token+"\n"), dataDir+"/token", "0600"); err != nil {
+		return err
+	}
+	listenAddr := fmt.Sprintf("0.0.0.0:%d", workerPort)
+	if probe.HasSystemdUsr {
+		logf("systemd --user サービスとしてワーカーを登録・起動しています...")
+		unit := fmt.Sprintf(`[Unit]
+Description=AHC Plaza Distributed Worker
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%s/.local/bin/ahc-plaza worker serve --listen %s --data-dir %s --threads %d
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+`, home, listenAddr, dataDir, threads)
+		unitPath := home + "/.config/systemd/user/ahc-plaza-worker.service"
+		if err := sess.uploadBytes(ctx, []byte(unit), unitPath, "0644"); err != nil {
+			return err
+		}
+		if _, stderr, err := sess.run(ctx, "systemctl --user daemon-reload && systemctl --user enable --now ahc-plaza-worker.service && systemctl --user restart ahc-plaza-worker.service", nil); err != nil {
+			return fmt.Errorf("systemd サービス起動に失敗しました: %w (%s)", err, strings.TrimSpace(stderr))
+		}
+		return nil
+	}
+	logf("バックグラウンドプロセスとしてワーカーを起動しています...")
+	pidFile := dataDir + "/worker.pid"
+	logFile := dataDir + "/worker.log"
+	cmd := fmt.Sprintf(
+		"if [ -f %s ]; then kill $(cat %s) >/dev/null 2>&1 || true; rm -f %s; fi; nohup %s worker serve --listen %s --data-dir %s --threads %d >%s 2>&1 </dev/null & echo $! > %s",
+		shellQuote(pidFile), shellQuote(pidFile), shellQuote(pidFile),
+		shellQuote(home+"/.local/bin/ahc-plaza"), shellQuote(listenAddr), shellQuote(dataDir), threads,
+		shellQuote(logFile), shellQuote(pidFile),
+	)
+	if _, stderr, err := sess.run(ctx, "sh -c "+shellQuote(cmd), nil); err != nil {
+		return fmt.Errorf("ネイティブワーカー起動に失敗しました: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// UninstallRemoteWorker は SSH 経由でリモートワーカーを停止・削除します。
+func UninstallRemoteWorker(ctx context.Context, node WorkerNode, req UninstallRequest, creds CredentialProvider, onLog func(string)) error {
+	logf := func(format string, args ...any) {
+		if onLog != nil {
+			onLog(fmt.Sprintf(format, args...))
+		}
+	}
+	target := strings.TrimSpace(node.SSHHost)
+	if target == "" {
+		return errors.New("このノードには SSH 接続先が記録されていないため自動アンインストールできません")
+	}
+	selfBin, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	sess := &sshSession{
+		target:     target,
+		port:       node.SSHPort,
+		user:       node.SSHUser,
+		keyPath:    node.SSHKeyPath,
+		selfBinary: selfBin,
+		creds:      creds,
+		log:        onLog,
+	}
+	logf("リモートホスト (%s) に接続しています...", target)
+	probe, err := probeRemoteHost(ctx, sess)
+	if err != nil {
+		return err
+	}
+
+	if node.DeployMode == DeployModeDocker || node.ContainerName != "" {
+		containerName := node.ContainerName
+		if containerName == "" {
+			containerName = DefaultContainerName
+		}
+		logf("Docker コンテナ (%s) を停止・削除しています...", containerName)
+		cmd := "docker rm -f " + shellQuote(containerName) + " >/dev/null 2>&1 || true"
+		if req.RemoveData {
+			logf("キャッシュボリューム (%s) も削除します...", DefaultVolumeName)
+			cmd += "; docker volume rm " + shellQuote(DefaultVolumeName) + " >/dev/null 2>&1 || true"
+		}
+		if _, stderr, err := runDockerCommand(ctx, sess, probe, cmd); err != nil {
+			return fmt.Errorf("Docker アンインストールに失敗しました: %w (%s)", err, strings.TrimSpace(stderr))
+		}
+		logf("Docker ワーカーを削除しました。")
+		return nil
+	}
+
+	logf("ネイティブワーカーを停止・削除しています...")
+	script := `
+systemctl --user disable --now ahc-plaza-worker.service >/dev/null 2>&1 || true
+rm -f "$HOME/.config/systemd/user/ahc-plaza-worker.service"
+systemctl --user daemon-reload >/dev/null 2>&1 || true
+if [ -f "$HOME/.local/share/ahc-plaza-worker/worker.pid" ]; then
+  kill "$(cat "$HOME/.local/share/ahc-plaza-worker/worker.pid")" >/dev/null 2>&1 || true
+  rm -f "$HOME/.local/share/ahc-plaza-worker/worker.pid"
+fi
+`
+	if req.RemoveData {
+		script += `rm -rf "$HOME/.local/share/ahc-plaza-worker"` + "\n"
+	}
+	if _, stderr, err := sess.run(ctx, "sh -c "+shellQuote(script), nil); err != nil {
+		return fmt.Errorf("ネイティブワーカーの削除に失敗しました: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	logf("ネイティブワーカーを削除しました。")
+	return nil
+}
+
+// DiscoveredPeer は Tailscale 等から検出された接続候補です。
+type DiscoveredPeer struct {
+	Source   string `json:"source"`
+	Name     string `json:"name"`
+	Host     string `json:"host"`
+	IP       string `json:"ip"`
+	OS       string `json:"os"`
+	Online   bool   `json:"online"`
+	DNSName  string `json:"dns_name,omitempty"`
+}
+
+// DiscoverTailscalePeers はローカルに tailscale CLI がある場合のみオンライン端末を候補として返します。
+func DiscoverTailscalePeers(ctx context.Context) []DiscoveredPeer {
+	path, err := exec.LookPath("tailscale")
+	if err != nil {
+		return []DiscoveredPeer{}
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cmdCtx, path, "status", "--json").Output()
+	if err != nil {
+		return []DiscoveredPeer{}
+	}
+	var parsed struct {
+		Peer map[string]struct {
+			HostName     string   `json:"HostName"`
+			DNSName      string   `json:"DNSName"`
+			OS           string   `json:"OS"`
+			Online       bool     `json:"Online"`
+			TailscaleIPs []string `json:"TailscaleIPs"`
+		} `json:"Peer"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		return []DiscoveredPeer{}
+	}
+	peers := make([]DiscoveredPeer, 0, len(parsed.Peer))
+	for _, p := range parsed.Peer {
+		if !p.Online || len(p.TailscaleIPs) == 0 {
+			continue
+		}
+		ipv4 := p.TailscaleIPs[0]
+		for _, ip := range p.TailscaleIPs {
+			if parsedIP := net.ParseIP(ip); parsedIP != nil && parsedIP.To4() != nil {
+				ipv4 = ip
+				break
+			}
+		}
+		dns := strings.TrimSuffix(p.DNSName, ".")
+		host := ipv4
+		if dns != "" {
+			host = dns
+		}
+		name := p.HostName
+		if name == "" {
+			name = host
+		}
+		peers = append(peers, DiscoveredPeer{
+			Source:  "tailscale",
+			Name:    name,
+			Host:    host,
+			IP:      ipv4,
+			OS:      p.OS,
+			Online:  p.Online,
+			DNSName: dns,
+		})
+	}
+	return peers
+}
