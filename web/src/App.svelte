@@ -8,9 +8,10 @@
   import RunTable from './components/RunTable.svelte'
   import SettingsPage from './components/SettingsPage.svelte'
   import TuningPage from './components/TuningPage.svelte'
+  import WorkersPanel from './components/WorkersPanel.svelte'
   import { errorMessage, requestJSON, requestText } from './lib/api'
   import { shortId, statusLabel } from './lib/formatters'
-  import type { CaseResult, Comparison, ConfigData, InputGenerateRequest, InputGenerateResult, InputGenerator, InputFeatureDefinition, Run, RunStatistics, Tab, TabDefinition, FeatureCondition, FeatureData } from './lib/types'
+  import type { CaseResult, Comparison, ConfigData, InputGenerateRequest, InputGenerateResult, InputGenerator, InputFeatureDefinition, Run, RunStatistics, Tab, TabDefinition, FeatureCondition, FeatureData, WorkersState } from './lib/types'
 
   type RunDetailResponse = {
     cases: CaseResult[]
@@ -71,6 +72,7 @@
   let logRefreshInFlight = false
   let runQuery = ''
   let showingRunDetail = false
+  let workersState: WorkersState | null = null
 
   const tabs: TabDefinition[] = [
     { id: 'overview', label: '実行', hint: '実行を開始' },
@@ -78,6 +80,7 @@
     { id: 'compare', label: '比較', hint: 'Runを比較' },
     { id: 'tuning', label: 'チューニング', hint: 'Optunaで定数を調整' },
     { id: 'input', label: '入力', hint: '入力ケースを生成' },
+    { id: 'workers', label: '計算資源', hint: '分散実行ノードを管理' },
     { id: 'settings', label: '設定', hint: 'プロジェクト設定を変更' }
   ]
 
@@ -87,6 +90,7 @@
     compare: '比較',
     input: '入力生成',
     tuning: 'チューニング',
+    workers: '計算資源',
     settings: '設定'
   })[activeTab]
 
@@ -134,6 +138,10 @@
   async function loadConfig() {
     configData = await requestJSON<ConfigData>('/api/config')
     resetRunDefaults()
+  }
+
+  async function loadWorkers() {
+    workersState = await requestJSON<WorkersState>('/api/workers')
   }
 
   function resetRunDefaults() {
@@ -349,6 +357,7 @@
 
   void loadRuns().catch((error) => { message = errorMessage(error) })
   void loadConfig().catch((error) => { message = errorMessage(error) })
+  void loadWorkers().catch(() => {})
   void loadSolvers().catch((error) => { solverError = errorMessage(error) })
   void loadInputDirectories().catch((error) => { inputDirectoryError = errorMessage(error) })
   void loadInputGenerators()
@@ -393,6 +402,8 @@
         {/if}
       {:else if activeTab === 'compare'}
         <ComparePage bind:compareA bind:compareB {runs} {comparison} features={analysisFeatures} objective={configData?.project.objective ?? 'max'} loading={comparing} onCompare={compareRuns} onInvalidate={() => comparison = null} onConfigureInputFormat={configureInputFormat} />
+      {:else if activeTab === 'workers'}
+        <WorkersPanel {workersState} onRefresh={loadWorkers} />
       {:else}
         <SettingsPage {configData} onSave={saveConfig} />
       {/if}

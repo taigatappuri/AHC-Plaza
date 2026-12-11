@@ -1,4 +1,4 @@
-export type Tab = 'overview' | 'tuning' | 'input' | 'detail' | 'compare' | 'settings'
+export type Tab = 'overview' | 'tuning' | 'input' | 'detail' | 'compare' | 'workers' | 'settings'
 
 export type InputGenerator = {
   name: string
@@ -169,6 +169,78 @@ export type Comparison = {
   filter: ComparisonFilter
   worker_comparison?: ComparisonWorkerSummary
   pairs: ComparisonPair[]
+}
+
+export type WorkersGlobalSettings = {
+  default_schedule_mode: 'deterministic' | 'dynamic'
+  include_local: boolean
+  time_scaling: boolean
+  local_threads: number
+  local_benchmark_score: number
+  local_benchmark_at: string
+}
+
+export type WorkerNode = {
+  id: string
+  name: string
+  url: string
+  has_token: boolean
+  threads: number
+  enabled: boolean
+  group: string
+  speed_factor: number
+  benchmark_score: number
+  benchmark_threads: number
+  benchmark_at: string
+  ssh_host: string
+  ssh_port: number
+  ssh_user: string
+  ssh_key_path: string
+  deploy_mode: string
+  container_name: string
+}
+
+export type WorkerHealth = {
+  status: string
+  version: string
+  hostname: string
+  os: string
+  arch: string
+  num_cpu: number
+  default_threads: number
+  has_pahcer: boolean
+  pahcer_version?: string
+  has_gxx: boolean
+  compiler_version?: string
+  has_cargo: boolean
+  active_runs: number
+  cache_bytes: number
+}
+
+export type WorkersState = {
+  settings: WorkersGlobalSettings
+  workers: WorkerNode[]
+  local_cpu: number
+}
+
+export type DiscoveredPeer = {
+  source: string
+  name: string
+  host: string
+  ip: string
+  os: string
+  online: boolean
+  dns_name?: string
+}
+
+export type WorkerActionJob = {
+  id: string
+  kind: 'setup' | 'uninstall'
+  status: 'running' | 'needs_ssh_password' | 'needs_sudo_password' | 'succeeded' | 'failed' | 'cancelled'
+  prompt?: string
+  logs: string[]
+  error?: string
+  node?: WorkerNode | null
 }
 
 export type TabDefinition = {
