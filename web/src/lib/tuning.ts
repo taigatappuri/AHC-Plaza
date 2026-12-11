@@ -14,4 +14,4 @@ type TuneStudyRequest = {
   solver: string; input_dir: string; threads: number; timeout_ms: number
   distributed?: boolean; include_local?: boolean; worker_ids?: string[]
 }
-export type TuneDetail = { worker_log: string; study: TuneStudy; active: boolean; usage_bytes: number; manifest: { request: TuneStudyRequest; parameters: TuneParameter[]; prepared: { config: { File: { project: { objective: string } } }; inputs: unknown[] } } }
+export type TuneDetail = { worker_log: string; study: TuneStudy; active: boolean; can_launch: boolean; usage_bytes: number; manifest: { request: TuneStudyRequest; parameters: TuneParameter[]; prepared: { config: { File: { project: { objective: string } } }; inputs: unknown[] } } }

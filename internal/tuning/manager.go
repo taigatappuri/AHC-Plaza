@@ -209,10 +209,7 @@ func (m *Manager) Start(ctx context.Context, r StartRequest) (domain.TuningStudy
 	if r.Trials < 1 || r.Trials > 10000 || r.Threads < 0 || r.Threads > 256 || r.TimeoutMS < 0 || r.Seed < 0 || uint64(r.Seed) > 4294967295 {
 		return s, fmt.Errorf("試行数(1〜10000)・並列数・タイムアウト・seedを確認してください")
 	}
-	m.mu.Lock()
-	unavailable := m.closed || len(m.active) > 0
-	m.mu.Unlock()
-	if unavailable {
+	if !m.CanLaunch() {
 		return s, fmt.Errorf("別のStudyが実行中または終了中です")
 	}
 	info := bundled.Status(m.Root)
@@ -287,11 +284,8 @@ func (m *Manager) Start(ctx context.Context, r StartRequest) (domain.TuningStudy
 		return s, e
 	}
 	s = domain.TuningStudy{ID: id, Status: "preparing", Trials: r.Trials, ManifestHash: params.Hash(b), BaselineRun: baseline, CreatedAt: time.Now().UTC()}
-	if e = m.save(&s); e != nil {
-		return s, e
-	}
-	success = true
-	e = m.launch(s, manifest)
+	s, e = m.launch(s, manifest)
+	success = e == nil
 	return s, e
 }
 func (m *Manager) Load(ctx context.Context, id string) (domain.TuningStudy, Manifest, error) {
@@ -317,12 +311,8 @@ func (m *Manager) Load(ctx context.Context, id string) (domain.TuningStudy, Mani
 func (m *Manager) Resume(ctx context.Context, id string, additional int, workersConfigPath string) (domain.TuningStudy, error) {
 	m.operationMu.Lock()
 	defer m.operationMu.Unlock()
-	m.mu.Lock()
-	_, active := m.active[id]
-	closed := m.closed
-	m.mu.Unlock()
-	if active || closed {
-		return domain.TuningStudy{}, fmt.Errorf("実行中または終了中です")
+	if !m.CanLaunch() {
+		return domain.TuningStudy{}, fmt.Errorf("別のStudyが実行中または終了中です")
 	}
 	s, v, e := m.Load(ctx, id)
 	if e != nil {
@@ -348,10 +338,7 @@ func (m *Manager) Resume(ctx context.Context, id string, additional int, workers
 	s.Trials += additional
 	s.Status = "preparing"
 	s.Error = ""
-	if e = m.save(&s); e != nil {
-		return s, e
-	}
-	return s, m.launch(s, v)
+	return m.launch(s, v)
 }
 func (m *Manager) verify(ctx context.Context, s domain.TuningStudy, v Manifest) error {
 	if v.Version == 1 {
@@ -424,28 +411,33 @@ func verifyBuildCompatibility(v Manifest, current BuildInspection) error {
 	}
 	return nil
 }
-func (m *Manager) launch(s domain.TuningStudy, v Manifest) error {
+func (m *Manager) CanLaunch() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.closed && len(m.active) == 0
+}
+
+func (m *Manager) launch(s domain.TuningStudy, v Manifest) (domain.TuningStudy, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || len(m.active) > 0 {
+		return s, fmt.Errorf("別のStudyが実行中または終了中です")
+	}
+	// 起動可否の確定と試行数の保存の間に別の起動や終了処理を挟まない。
+	if err := m.save(&s); err != nil {
+		return s, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &activity{cancel: cancel, done: make(chan struct{}), started: time.Now(), priorElapsed: s.Elapsed}
-	m.mu.Lock()
-	if m.closed || len(m.active) > 0 {
-		m.mu.Unlock()
-		cancel()
-		s.Status = "paused"
-		s.Error = "別のStudyが実行中です"
-		m.save(&s)
-		return fmt.Errorf("同時に実行できるStudyは1つです")
-	}
 	m.active[s.ID] = a
 	m.wg.Add(1)
-	m.mu.Unlock()
-	go func() {
+	go func(s domain.TuningStudy) {
 		defer m.wg.Done()
 		defer cancel()
 		defer func() { m.mu.Lock(); delete(m.active, s.ID); m.mu.Unlock(); close(a.done) }()
 		m.run(ctx, a, &s, v)
-	}()
-	return nil
+	}(s)
+	return s, nil
 }
 func (m *Manager) Pause(id string, immediate bool) error {
 	m.mu.Lock()

@@ -91,6 +91,42 @@ func TestInspectBuildRequiresTestSteps(t *testing.T) {
 	}
 }
 
+func TestRejectedResumeKeepsStoredStudy(t *testing.T) {
+	root := t.TempDir()
+	db, err := store.OpenSQLite(filepath.Join(root, "studies.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	study := domain.TuningStudy{ID: "finished", Status: "completed", Trials: 1, Completed: 1}
+	m := &Manager{Root: root, Store: db, active: map[string]*activity{"running": {}}}
+	if err := m.save(&study); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := m.Resume(ctx, study.ID, 3, ""); err == nil || !strings.Contains(err.Error(), "実行中") {
+			t.Fatalf("別のStudyの実行中に再開した結果: %v", err)
+		}
+	}
+
+	// 条件の検証中に終了要求が届いた場合も、追加試行数は保存しない。
+	delete(m.active, "running")
+	m.BeginShutdown()
+	proposed := study
+	proposed.Trials += 3
+	proposed.Status = "preparing"
+	if _, err := m.launch(proposed, Manifest{}); err == nil {
+		t.Fatal("終了処理中に起動しました")
+	}
+
+	got, err := db.GetStudy(ctx, study.ID)
+	if err != nil || got.Trials != 1 || got.Status != "completed" || got.Error != "" || !got.UpdatedAt.Equal(study.UpdatedAt) {
+		t.Fatalf("拒否した再開でStudyが変化しました: %+v, %v", got, err)
+	}
+}
+
 func TestManifestV1CannotResume(t *testing.T) {
 	m := &Manager{}
 	if err := m.verify(context.Background(), domain.TuningStudy{}, Manifest{Version: 1}); err == nil || !strings.Contains(err.Error(), "閲覧と書き出し") {

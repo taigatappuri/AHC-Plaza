@@ -172,7 +172,7 @@ func (s *Server) handleTuning(w http.ResponseWriter, r *http.Request) {
 					f.Close()
 				}
 			}
-			writeJSON(w, 200, map[string]any{"study": study, "manifest": manifest, "usage_bytes": s.Tuning.Usage(id), "active": active, "worker_log": workerLog})
+			writeJSON(w, 200, map[string]any{"study": study, "manifest": manifest, "usage_bytes": s.Tuning.Usage(id), "active": active, "can_launch": s.Tuning.CanLaunch(), "worker_log": workerLog})
 		}
 		return
 	}
