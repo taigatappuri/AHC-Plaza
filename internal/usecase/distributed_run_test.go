@@ -146,12 +146,19 @@ measure_time = true
 	if len(results) != 4 {
 		t.Fatalf("expected 4 results, got %d", len(results))
 	}
+	if err := os.RemoveAll(inSetDir); err != nil {
+		t.Fatal(err)
+	}
 	for i, r := range results {
 		if r.WorkerName != "remote-a" || r.WorkerID != "remote-a" || r.Score != float64((i+2)*50) || r.Status != "succeeded" {
 			t.Fatalf("unexpected case %d: %+v", i, r)
 		}
 		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(r.OutputPath))); err != nil {
 			t.Fatalf("missing collected output file: %v", err)
+		}
+		input, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(r.InputPath)))
+		if err != nil || string(input) != fmt.Sprintf("%d\n", i+2) {
+			t.Fatalf("Run の入力を再読込できません: %q %v", input, err)
 		}
 	}
 }

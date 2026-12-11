@@ -12,6 +12,7 @@ import (
 	"github.com/taigatappuri/AHC-Plaza/internal/config"
 	"github.com/taigatappuri/AHC-Plaza/internal/distributed"
 	"github.com/taigatappuri/AHC-Plaza/internal/domain"
+	"github.com/taigatappuri/AHC-Plaza/internal/pahcer"
 	"github.com/taigatappuri/AHC-Plaza/internal/store"
 )
 
@@ -83,8 +84,15 @@ func executeDistributedRun(
 		return RunSummary{}, fmt.Errorf("pahcer設定ファイルを読み込めません: %w", err)
 	}
 	inputBlobMap := make(map[string]string, len(inputCases))
+	stagedInputs := inputCases
+	if request.Prepared == nil {
+		stagedInputs, err = pahcer.StageInputCases(filepath.Join(runDir, "inputs"), inputCases)
+		if err != nil {
+			return RunSummary{}, err
+		}
+	}
 	blobPathBySHA := map[string]string{source.SHA256: source.SnapshotPath}
-	for idx, ic := range inputCases {
+	for idx, ic := range stagedInputs {
 		inputBlobMap[fmt.Sprintf("%04d.txt", idx)] = ic.SHA256
 		blobPathBySHA[ic.SHA256] = ic.Path
 	}
@@ -144,7 +152,7 @@ func executeDistributedRun(
 		ProjectDir:    projectDir,
 		ProjectTarGz:  projectTar,
 		ProjectHash:   projectHash,
-		Inputs:        inputCases,
+		Inputs:        stagedInputs,
 		InputBlobMap:  inputBlobMap,
 		BlobPathBySHA: blobPathBySHA,
 	}

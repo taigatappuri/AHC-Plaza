@@ -2,7 +2,6 @@ package distributed
 
 import (
 	"context"
-	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -48,12 +47,12 @@ func NewLocalWorker(runDir, pahcerBinary, caseRunner string, threads int) *Local
 	}
 }
 
-func (l *LocalWorker) ID() string           { return "local" }
-func (l *LocalWorker) Name() string         { return "local" }
-func (l *LocalWorker) IsLocal() bool        { return true }
+func (l *LocalWorker) ID() string             { return "local" }
+func (l *LocalWorker) Name() string           { return "local" }
+func (l *LocalWorker) IsLocal() bool          { return true }
 func (l *LocalWorker) ConfiguredThreads() int { return l.threads }
-func (l *LocalWorker) Threads() int         { return l.threads }
-func (l *LocalWorker) SpeedFactor() float64 { return l.speedFactor }
+func (l *LocalWorker) Threads() int           { return l.threads }
+func (l *LocalWorker) SpeedFactor() float64   { return l.speedFactor }
 
 func (l *LocalWorker) Prepare(ctx context.Context, bundle *RunBundle, opts WorkerRunOptions) (PrepareRunResponse, error) {
 	if opts.Threads > 0 {
@@ -75,7 +74,7 @@ func (l *LocalWorker) Prepare(ctx context.Context, bundle *RunBundle, opts Worke
 	}
 	if bundle.ToolsDir != "" {
 		if info, err := os.Stat(bundle.ToolsDir); err == nil && info.IsDir() {
-			if err := copyTreeRegular(bundle.ToolsDir, filepath.Join(l.workspaceDir, "tools")); err != nil {
+			if err := copyTreeRegular(bundle.ToolsDir, filepath.Join(l.workspaceDir, "tools"), "in", "out", "err", ".git"); err != nil {
 				return PrepareRunResponse{}, fmt.Errorf("toolsを展開できません: %w", err)
 			}
 		}
@@ -92,11 +91,8 @@ func (l *LocalWorker) Prepare(ctx context.Context, bundle *RunBundle, opts Worke
 	if err := copyFileMode(bundle.SourcePath, filepath.Join(l.workspaceDir, filepath.FromSlash(target)), 0o644); err != nil {
 		return PrepareRunResponse{}, fmt.Errorf("ソースファイルをコピーできません: %w", err)
 	}
-	for idx, inputCase := range bundle.Inputs {
-		dst := filepath.Join(l.workspaceDir, "tools", "in", fmt.Sprintf("%04d.txt", idx))
-		if err := copyFileMode(inputCase.Path, dst, 0o644); err != nil {
-			return PrepareRunResponse{}, fmt.Errorf("入力ケースを配置できません (%s): %w", inputCase.ID, err)
-		}
+	if _, err := pahcer.StageInputCases(filepath.Join(l.workspaceDir, "tools", "in"), bundle.Inputs); err != nil {
+		return PrepareRunResponse{}, err
 	}
 	l.settingOrig = filepath.Join(l.workspaceDir, bundle.SettingName+".orig")
 	if err := os.WriteFile(l.settingOrig, []byte(bundle.SettingTOML), 0o644); err != nil {
@@ -233,7 +229,6 @@ func (l *LocalWorker) RunChunk(ctx context.Context, runID string, req RunChunkRe
 		})
 	}
 	// ローカルワーカーの out/err はすでに runDir/workspace/tools/{out,err} にあるため再アーカイブ不要
-	_ = base64.StdEncoding
 	return resp, nil
 }
 
