@@ -133,6 +133,7 @@ func executeDistributedRun(
 		sourceTarget = "main.cpp"
 	}
 	bundle := &distributed.RunBundle{
+		TrackBuild:    request.CheckTools != nil,
 		RunID:         runID,
 		SourceTarget:  sourceTarget,
 		SourcePath:    source.SnapshotPath,
@@ -206,6 +207,7 @@ func executeDistributedRun(
 		InvalidScore:  cfg.File.Score.InvalidScore,
 		ScheduleMode:  scheduleMode,
 		TimeScaling:   timeScaling,
+		CheckTools:    request.CheckTools,
 		PinWorkers:    request.TuningStudy != "" && scheduleMode == distributed.ScheduleModeDeterministic,
 		OnProgress:    request.OnProgress,
 	})

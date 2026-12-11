@@ -778,6 +778,7 @@ func (m *Manager) evaluate(ctx context.Context, s domain.TuningStudy, v Manifest
 		return 0, e
 	}
 	summary, e := usecase.ExecuteRunWithStore(ctx, usecase.RunRequest{
+		CheckTools:          studyToolchainCheck(dir, v, runID == s.BaselineRun),
 		RunID:               runID,
 		ConfigPath:          m.ConfigPath,
 		WorkersConfigPath:   v.Request.WorkersConfigPath,

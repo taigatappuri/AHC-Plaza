@@ -9,6 +9,7 @@ import (
 
 // RunRequest はCLI/APIから受け取ったRun実行条件です。
 type RunRequest struct {
+	CheckTools          distributed.ToolchainCheck    `json:"-"`
 	Prepared            *PreparedRun                  `json:"-"`
 	TuningStudy         string                        `json:"-"`
 	RunID               string                        `json:"-"`

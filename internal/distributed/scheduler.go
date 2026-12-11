@@ -48,6 +48,7 @@ type ScheduleOptions struct {
 	InvalidScore  float64
 	ScheduleMode  string // "deterministic" or "dynamic"
 	TimeScaling   bool
+	CheckTools    ToolchainCheck
 	PinWorkers    bool // 固定割り当てのチューニングでは、別の計算資源へケースを移さない。
 	OnProgress    func(RunProgress)
 }
@@ -364,6 +365,23 @@ func ExecuteDistributed(ctx context.Context, opts ScheduleOptions) (ScheduleResu
 		}
 		err := fmt.Errorf("%w: 固定した計算資源を準備できません: %s", ErrWorkerUnavailable, strings.Join(snap.Warnings, " / "))
 		return ScheduleResult{Status: domain.RunFailed, Error: err.Error(), Warnings: snap.Warnings, Progress: snap}, err
+	}
+
+	if opts.CheckTools != nil {
+		tools := make(map[string]WorkerToolchain, len(prepared))
+		for _, pw := range prepared {
+			if !pw.worker.IsLocal() {
+				tools[pw.worker.ID()] = WorkerToolchain{
+					Compiler: pw.resp.CompilerVersion, Pahcer: pw.resp.PahcerVersion,
+					BuildDigest: pw.resp.BuildDigest, Threads: pw.opts.Threads,
+				}
+			}
+		}
+		if err := opts.CheckTools(tools); err != nil {
+			err = fmt.Errorf("%w: %w", ErrWorkerUnavailable, err)
+			snap := emitProgress()
+			return ScheduleResult{Status: domain.RunFailed, Error: err.Error(), Warnings: snap.Warnings, Progress: snap}, err
+		}
 	}
 
 	// 2. チャンク計画

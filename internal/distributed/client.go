@@ -15,6 +15,7 @@ import (
 
 // RunBundle は親機から各ワーカーへ配布する Run の共通資材です。
 type RunBundle struct {
+	TrackBuild    bool
 	RunID         string
 	SourceTarget  string
 	SourcePath    string
@@ -169,6 +170,7 @@ func (c *WorkerClient) Prepare(ctx context.Context, bundle *RunBundle, opts Work
 
 	// 4. PrepareRun リクエスト
 	req := PrepareRunRequest{
+		TrackBuild:    bundle.TrackBuild,
 		RunID:         bundle.RunID,
 		ToolsHash:     bundle.ToolsHash,
 		ProjectHash:   bundle.ProjectHash,

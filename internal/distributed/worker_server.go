@@ -535,6 +535,14 @@ func (s *WorkerServer) handleRunPrepare(w http.ResponseWriter, r *http.Request, 
 	if timeoutMS <= 0 {
 		timeoutMS = 2000
 	}
+	var buildDigest string
+	if req.TrackBuild {
+		buildDigest, err = workerBuildDigest(settingPath, wsDir, s.PahcerBinary)
+		if err != nil {
+			writeWorkerJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("ビルド環境を確認できません: %v", err)})
+			return
+		}
+	}
 	sess := &workerRunSession{
 		runID:         runID,
 		workspaceDir:  wsDir,
@@ -565,6 +573,7 @@ func (s *WorkerServer) handleRunPrepare(w http.ResponseWriter, r *http.Request, 
 	gxxVer, _ := probeCommandVersion("g++", "--version")
 	pahcerVer, _ := probeCommandVersion(s.PahcerBinary, "--version")
 	writeWorkerJSON(w, http.StatusOK, PrepareRunResponse{
+		BuildDigest:     buildDigest,
 		Ready:           true,
 		EffectiveThread: threads,
 		CompilerVersion: gxxVer,

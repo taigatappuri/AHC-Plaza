@@ -65,6 +65,7 @@ type ToolsCheckResponse struct {
 
 // PrepareRunRequest はワーカー上に Run ワークスペースを準備するリクエストです。
 type PrepareRunRequest struct {
+	TrackBuild    bool              `json:"track_build,omitempty"`
 	RunID         string            `json:"run_id"`
 	ToolsHash     string            `json:"tools_hash,omitempty"`
 	ProjectHash   string            `json:"project_hash,omitempty"`
@@ -82,6 +83,7 @@ type PrepareRunRequest struct {
 }
 
 type PrepareRunResponse struct {
+	BuildDigest     string `json:"build_digest,omitempty"`
 	Ready           bool   `json:"ready"`
 	EffectiveThread int    `json:"effective_threads"`
 	CompilerVersion string `json:"compiler_version,omitempty"`
