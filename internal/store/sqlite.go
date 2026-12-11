@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/taigatappuri/AHC-Plaza/internal/domain"
@@ -149,11 +150,11 @@ func (s *SQLiteStore) SaveCaseResults(ctx context.Context, results []domain.Case
 			_, err := tx.ExecContext(ctx, `
 	INSERT OR REPLACE INTO cases (
   run_id, input_case_id, seed, input_path, score, execution_time_ns, status,
-  stdout_path, stderr_path, output_path, error_message
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  stdout_path, stderr_path, output_path, error_message, worker_name, worker_id
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `, result.RunID, result.InputCaseID, result.Seed, result.InputPath, result.Score,
 				result.ExecutionTime.Nanoseconds(), result.Status, result.StdoutPath,
-				result.StderrPath, result.OutputPath, result.ErrorMessage)
+				result.StderrPath, result.OutputPath, result.ErrorMessage, result.WorkerName, result.WorkerID)
 			if err != nil {
 				return err
 			}
@@ -177,9 +178,9 @@ func (s *SQLiteStore) transaction(ctx context.Context, action func(*sql.Tx) erro
 // ListRunSummaries はRun一覧に必要な集約値を1回のSQLで取得します。
 // API層でRunごとにCase結果を問い合わせるN+1を避けるための読み取り専用クエリです。
 func (s *SQLiteStore) ListRunSummaries(ctx context.Context, limit int) ([]domain.RunWithStats, error) {
-	return s.ListRunSummariesWithTuning(ctx, limit, false)
+	return s.ListRunSummariesWithTuning(ctx, limit, false, nil)
 }
-func (s *SQLiteStore) ListRunSummariesWithTuning(ctx context.Context, limit int, includeTuning bool) ([]domain.RunWithStats, error) {
+func (s *SQLiteStore) ListRunSummariesWithTuning(ctx context.Context, limit int, includeTuning bool, excludedStatuses []string) ([]domain.RunWithStats, error) {
 	if limit <= 0 {
 		limit = -1
 	}
@@ -188,7 +189,7 @@ func (s *SQLiteStore) ListRunSummariesWithTuning(ctx context.Context, limit int,
 	SELECT r.id, r.run_number, r.problem, r.objective, r.solver_path, r.input_dir, r.input_cases_hash,
 	       r.source_path, r.source_hash, r.config_hash, r.pahcer_version, r.compiler_version,
        r.threads, r.timeout_ms, r.status, r.comment, r.created_at, r.started_at, r.finished_at,
-       c.input_case_id, c.score, c.execution_time_ns
+       c.input_case_id, c.score, c.execution_time_ns, c.status
 FROM (
   SELECT * FROM runs WHERE (? OR tuning_study = '') ORDER BY run_number DESC, id LIMIT ?
 	) r
@@ -205,13 +206,14 @@ FROM (
 		var inputCaseID sql.NullString
 		var score sql.NullFloat64
 		var executionTimeNs sql.NullInt64
-		if err := scanRunColumns(rows, &run, &inputCaseID, &score, &executionTimeNs); err != nil {
+		var caseStatus sql.NullString
+		if err := scanRunColumns(rows, &run, &inputCaseID, &score, &executionTimeNs, &caseStatus); err != nil {
 			return nil, err
 		}
 		if len(result) == 0 || result[len(result)-1].ID != run.ID {
 			result = append(result, domain.RunWithStats{Run: run})
 		}
-		if !inputCaseID.Valid {
+		if !inputCaseID.Valid || slices.Contains(excludedStatuses, caseStatus.String) {
 			continue
 		}
 		if !score.Valid || !executionTimeNs.Valid {
@@ -244,7 +246,7 @@ FROM (
 func (s *SQLiteStore) GetCaseResults(ctx context.Context, runID string) ([]domain.CaseResult, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT run_id, input_case_id, input_path, score, execution_time_ns, status,
-       seed, stdout_path, stderr_path, output_path, error_message
+       seed, stdout_path, stderr_path, output_path, error_message, worker_name, worker_id
 FROM cases WHERE run_id = ? ORDER BY input_case_id
 `, runID)
 	if err != nil {
@@ -257,7 +259,7 @@ FROM cases WHERE run_id = ? ORDER BY input_case_id
 		var executionTime int64
 		if err := rows.Scan(&item.RunID, &item.InputCaseID, &item.InputPath, &item.Score,
 			&executionTime, &item.Status, &item.Seed, &item.StdoutPath, &item.StderrPath,
-			&item.OutputPath, &item.ErrorMessage); err != nil {
+			&item.OutputPath, &item.ErrorMessage, &item.WorkerName, &item.WorkerID); err != nil {
 			return nil, fmt.Errorf("could not read Case result: %w", err)
 		}
 		item.ExecutionTime = time.Duration(executionTime)

@@ -31,8 +31,8 @@ test('入力条件が有効なときは比較対象になったケースだけ�
   assert.deepEqual(comparisonCasesForResult(cases, comparison(true, ['0002', '0000'])), [cases[0], cases[2]])
 })
 
-test('入力条件がないときはすべての共通ケースを返す', () => {
-  assert.deepEqual(comparisonCasesForResult(cases, comparison(false, ['0000', '0001', '0002'])), cases)
+test('入力条件がないときも統計対象のケースだけを返す', () => {
+  assert.deepEqual(comparisonCasesForResult(cases, comparison(false, ['0001'])), [cases[1]])
 })
 
 test('比較結果がないときはすべての共通ケースを返す', () => {

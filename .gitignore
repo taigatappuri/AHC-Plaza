@@ -6,6 +6,7 @@
 /web/dist/
 /web/node_modules/
 /dist/
+/internal/distributed/workerbin/
 .DS_Store
 .idea/
 .vscode/

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/taigatappuri/AHC-Plaza/internal/config"
+	"github.com/taigatappuri/AHC-Plaza/internal/distributed"
 	"github.com/taigatappuri/AHC-Plaza/internal/domain"
 	"github.com/taigatappuri/AHC-Plaza/internal/statistics"
 	"github.com/taigatappuri/AHC-Plaza/internal/usecase"
@@ -149,7 +150,11 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		limit := 100
-		runs, err := s.Store.ListRunSummariesWithTuning(r.Context(), limit, r.URL.Query().Get("include_tuning") == "true")
+		cfg, err := config.Load(s.ConfigPath)
+		if writeErrorIf(w, http.StatusInternalServerError, err) {
+			return
+		}
+		runs, err := s.Store.ListRunSummariesWithTuning(r.Context(), limit, r.URL.Query().Get("include_tuning") == "true", statistics.ExcludedStatuses(cfg.File.Score.IncludeInvalidCases))
 		if writeErrorIf(w, http.StatusInternalServerError, err) {
 			return
 		}
@@ -178,7 +183,10 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	input.RunID, input.ConfigPath = runID, s.ConfigPath
+	input.RunID, input.ConfigPath, input.WorkersConfigPath = runID, s.ConfigPath, s.WorkersConfig
+	input.OnProgress = func(p distributed.RunProgress) {
+		s.recordRunProgress(runID, p)
+	}
 	if !s.registerRun(runID, cancel) {
 		cancel()
 		writeError(w, http.StatusServiceUnavailable, errors.New("サーバーを終了中です"))
@@ -328,18 +336,23 @@ func (s *Server) getRun(w http.ResponseWriter, r *http.Request, runID string) {
 	if !ok {
 		return
 	}
-	var err error
-	runStatistics := domain.RunStatistics{}
-	if len(cases) > 0 {
-		runStatistics, err = statistics.SummarizeRunResults(cases)
+	cfg, err := config.Load(s.ConfigPath)
+	if writeErrorIf(w, http.StatusInternalServerError, err) {
+		return
+	}
+	includeInvalid := cfg.File.Score.IncludeInvalidCases
+	scoredCases := statistics.FilterInvalid(cases, includeInvalid)
+	runStatistics := struct {
+		domain.RunStatistics
+		ExcludedStatuses []string `json:"excluded_statuses,omitempty"`
+	}{ExcludedStatuses: statistics.ExcludedStatuses(includeInvalid)}
+	if len(scoredCases) > 0 {
+		runStatistics.RunStatistics, err = statistics.SummarizeRunResults(scoredCases)
 		if writeErrorIf(w, http.StatusInternalServerError, err) {
 			return
 		}
 	}
-	featureData, err := s.buildFeatureData(r.Context(), cases)
-	if writeErrorIf(w, http.StatusInternalServerError, err) {
-		return
-	}
+	featureData := s.buildFeatureDataForInputFormat(r.Context(), scoredCases, cfg.File.InputFormat)
 	var executionResult *usecase.RunSummary
 	resultPath := filepath.Join(s.Root, "ahc-plaza", "runs", runID, "result.json")
 	if content, readErr := os.ReadFile(resultPath); readErr == nil {
@@ -430,6 +443,9 @@ func (s *Server) streamEvents(w http.ResponseWriter, r *http.Request, runID stri
 			}
 			if failure := s.runFailure(runID); failure != "" {
 				event["error"] = failure
+			}
+			if progress, ok := s.runProgress(runID); ok {
+				event["progress"] = progress
 			}
 			writeSSE(w, event)
 			flusher.Flush()

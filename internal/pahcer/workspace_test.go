@@ -1,6 +1,8 @@
 package pahcer
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -43,7 +45,7 @@ measure_time = true
 	}
 
 	workspace, err := PrepareWorkspace(filepath.Join(root, "run"), source, filepath.Join(root, "tools"), filepath.Join(root, "pahcer_config.toml"), []domain.InputCase{{
-		ID: "case-a.txt", Path: inputPath, SHA256: "hash", Size: 6,
+		ID: "case-a.txt", Path: inputPath, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("input\n"))), Size: 6,
 	}}, WorkspaceOptions{Threads: 4, CaseTimeoutMilliseconds: 75, CaseRunner: "/opt/ahc-plaza"})
 	if err != nil {
 		t.Fatal(err)
@@ -77,6 +79,23 @@ measure_time = true
 	}
 }
 
+func TestStageInputDetectsChangedFiles(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "0000.txt")
+	if err := os.WriteFile(input, []byte("changed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cases := []domain.InputCase{{ID: "0000.txt", Path: input, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("original")))}}
+	for _, dest := range []string{t.TempDir(), dir} {
+		if _, err := StageInputCases(dest, cases); err == nil {
+			t.Fatal("列挙後に変更された入力が受け付けられました")
+		}
+	}
+	if data, err := os.ReadFile(input); err != nil || string(data) != "changed" {
+		t.Fatalf("検証で入力が書き換わりました: %q (%v)", data, err)
+	}
+}
+
 func TestPrepareWorkspaceAcceptsExamplePahcerConfig(t *testing.T) {
 	_, filename, _, _ := runtime.Caller(0)
 	projectRoot := filepath.Join(filepath.Dir(filename), "..", "..", "example")
@@ -88,7 +107,7 @@ func TestPrepareWorkspaceAcceptsExamplePahcerConfig(t *testing.T) {
 		sourcePath = filepath.Join(projectRoot, "main.cpp")
 	}
 	inputCases := []domain.InputCase{{
-		ID: "0000.txt", Path: filepath.Join(projectRoot, "tools", "in", "0000.txt"), SHA256: "hash", Size: 1,
+		ID: "0000.txt", Path: filepath.Join(projectRoot, "tools", "in", "0000.txt"),
 	}}
 	workspace, err := PrepareWorkspace(
 		t.TempDir(),

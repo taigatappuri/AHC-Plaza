@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/taigatappuri/AHC-Plaza/internal/distributed"
 	"github.com/taigatappuri/AHC-Plaza/internal/inputfeature"
 	"github.com/taigatappuri/AHC-Plaza/internal/process"
 	"github.com/taigatappuri/AHC-Plaza/internal/store"
@@ -36,6 +37,9 @@ type Server struct {
 	closing       bool
 	cancels       map[string]context.CancelFunc
 	failures      map[string]string
+	progress      map[string]distributed.RunProgress
+	workerJobs    map[string]*workerActionJob
+	WorkersConfig string
 }
 
 func New(root, configPath string) (*Server, error) { return NewWithVersion(root, configPath, "dev") }
@@ -79,7 +83,18 @@ func NewWithVersion(root, configPath, version string) (*Server, error) {
 		return nil, err
 	}
 	success = true
-	return &Server{Tuning: manager, unlockProject: unlock, Root: root, ConfigPath: configPath, Store: database, featureRunner: featureRunner, cancels: make(map[string]context.CancelFunc), failures: make(map[string]string)}, nil
+	return &Server{
+		Tuning:        manager,
+		unlockProject: unlock,
+		Root:          root,
+		ConfigPath:    configPath,
+		Store:         database,
+		featureRunner: featureRunner,
+		cancels:       make(map[string]context.CancelFunc),
+		failures:      make(map[string]string),
+		progress:      make(map[string]distributed.RunProgress),
+		workerJobs:    make(map[string]*workerActionJob),
+	}, nil
 }
 
 func (s *Server) Close() error {
@@ -113,9 +128,14 @@ func (s *Server) BeginShutdown() {
 		return
 	}
 	s.closing = true
-	cancels := make([]context.CancelFunc, 0, len(s.cancels))
+	cancels := make([]context.CancelFunc, 0, len(s.cancels)+len(s.workerJobs))
 	for _, cancel := range s.cancels {
 		cancels = append(cancels, cancel)
+	}
+	for _, job := range s.workerJobs {
+		if job.cancel != nil {
+			cancels = append(cancels, job.cancel)
+		}
 	}
 	s.mu.Unlock()
 	for _, cancel := range cancels {
@@ -138,6 +158,14 @@ func (s *Server) finishRun(runID string) {
 	s.mu.Lock()
 	delete(s.cancels, runID)
 	s.mu.Unlock()
+	go func(id string) {
+		time.Sleep(30 * time.Second)
+		s.mu.Lock()
+		if _, active := s.cancels[id]; !active {
+			delete(s.progress, id)
+		}
+		s.mu.Unlock()
+	}(runID)
 	s.runWG.Done()
 }
 
@@ -151,6 +179,19 @@ func (s *Server) runFailure(runID string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.failures[runID]
+}
+
+func (s *Server) recordRunProgress(runID string, p distributed.RunProgress) {
+	s.mu.Lock()
+	s.progress[runID] = p
+	s.mu.Unlock()
+}
+
+func (s *Server) runProgress(runID string) (distributed.RunProgress, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.progress[runID]
+	return p, ok
 }
 
 // Handler はAPIと埋め込み済みフロントエンドを同じHTTPサーバーへ登録します。
@@ -169,6 +210,20 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/input-generate-tool", s.handleToolInputGenerate)
 	mux.HandleFunc("GET /api/input-features", s.handleInputFeatures)
 	mux.HandleFunc("POST /api/compare", s.handleCompare)
+	mux.HandleFunc("GET /api/compare/cases", s.handleComparisonCases)
+	for _, method := range []string{"GET", "POST"} {
+		mux.HandleFunc(method+" /api/workers", s.handleWorkersRoot)
+	}
+	mux.HandleFunc("PUT /api/workers/settings", s.handleWorkerSettings)
+	mux.HandleFunc("POST /api/workers/benchmark-local", s.handleWorkerBenchmarkLocal)
+	mux.HandleFunc("GET /api/workers/discover", s.handleWorkersDiscover)
+	mux.HandleFunc("POST /api/workers/setup", s.handleWorkersSetup)
+	for _, method := range []string{"GET", "POST"} {
+		mux.HandleFunc(method+" /api/workers/jobs/", s.handleWorkerJob)
+	}
+	for _, method := range []string{"PUT", "DELETE", "POST"} {
+		mux.HandleFunc(method+" /api/workers/", s.handleWorkerItem)
+	}
 	for _, method := range []string{"GET", "PUT"} {
 		mux.HandleFunc(method+" /api/config", s.handleConfig)
 	}
@@ -178,5 +233,5 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/visualizer/download", s.handleVisualizerDownload)
 	mux.HandleFunc("GET /visualizer/", s.handleVisualizerAsset)
 	mux.HandleFunc("GET /", s.handleStatic)
-	return securityHeaders(mux)
+	return securityHeaders(http.NewCrossOriginProtection().Handler(mux))
 }

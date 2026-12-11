@@ -34,6 +34,7 @@ jobs:
         working-directory: web
       - run: make check
       - run: make build
+      - run: go test -tags worker_bundle ./internal/distributed -run TestBundledWorkerUpload
 
   tuning-runtime:
     strategy:

@@ -171,7 +171,7 @@ func (s *Server) getCaseFile(w http.ResponseWriter, r *http.Request, runID strin
 }
 
 func validRunID(runID string) bool {
-	return runID != "" && filepath.Base(runID) == runID && runID != "." && runID != string(filepath.Separator)
+	return runID != "." && filepath.IsLocal(runID) && filepath.Base(runID) == runID
 }
 
 func visualizerEntry(directory string) (string, error) {

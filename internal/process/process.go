@@ -1,9 +1,11 @@
 package process
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,12 +23,13 @@ const (
 )
 
 type Request struct {
-	Command    []string
-	Dir        string
-	Env        []string
-	StdoutPath string
-	StderrPath string
-	Timeout    time.Duration
+	Command      []string
+	Dir          string
+	Env          []string
+	StdoutPath   string
+	StderrPath   string
+	Timeout      time.Duration
+	OnStdoutLine func(string)
 }
 
 type Result struct {
@@ -74,7 +77,13 @@ func Run(ctx context.Context, request Request) (Result, error) {
 	command := exec.CommandContext(runContext, request.Command[0], request.Command[1:]...)
 	command.Dir = request.Dir
 	command.Env = append(os.Environ(), request.Env...)
-	command.Stdout = stdout
+	var lineTap *lineCallbackWriter
+	if request.OnStdoutLine != nil {
+		lineTap = &lineCallbackWriter{onLine: request.OnStdoutLine}
+		command.Stdout = io.MultiWriter(stdout, lineTap)
+	} else {
+		command.Stdout = stdout
+	}
 	command.Stderr = stderr
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 	command.Cancel = func() error {
@@ -84,6 +93,9 @@ func Run(ctx context.Context, request Request) (Result, error) {
 
 	startedAt := time.Now().UTC()
 	err = command.Run()
+	if lineTap != nil {
+		lineTap.Flush()
+	}
 	result := Result{Status: StatusSucceeded, StartedAt: startedAt, FinishedAt: time.Now().UTC(), Error: err}
 	switch {
 	case ctx.Err() != nil:
@@ -115,4 +127,64 @@ func exitCode(err error) int {
 		return exitError.ExitCode()
 	}
 	return -1
+}
+
+const maxStdoutCallbackLineBytes = 64 << 10
+
+type lineCallbackWriter struct {
+	onLine   func(string)
+	buf      bytes.Buffer
+	overflow bool
+}
+
+func (w *lineCallbackWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		idx := bytes.IndexByte(p, '\n')
+		if idx < 0 {
+			w.appendChunk(p)
+			break
+		}
+		w.appendChunk(p[:idx])
+		w.emit()
+		p = p[idx+1:]
+	}
+	return n, nil
+}
+
+func (w *lineCallbackWriter) appendChunk(chunk []byte) {
+	if w.overflow {
+		return
+	}
+	if w.buf.Len()+len(chunk) > maxStdoutCallbackLineBytes {
+		w.buf.Reset()
+		w.overflow = true
+		return
+	}
+	w.buf.Write(chunk)
+}
+
+func (w *lineCallbackWriter) Flush() {
+	if w.overflow {
+		w.overflow = false
+		w.buf.Reset()
+		return
+	}
+	if w.buf.Len() > 0 {
+		w.emit()
+	}
+}
+
+func (w *lineCallbackWriter) emit() {
+	if w.overflow {
+		w.overflow = false
+		w.buf.Reset()
+		return
+	}
+	line := w.buf.String()
+	w.buf.Reset()
+	if len(line) > 0 && line[len(line)-1] == '\r' {
+		line = line[:len(line)-1]
+	}
+	w.onLine(line)
 }

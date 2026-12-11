@@ -62,7 +62,7 @@ func buildCaseResults(root, runID string, workspace pahcer.Workspace, inputCases
 			RunID:         runID,
 			InputCaseID:   inputCase.ID,
 			Seed:          item.Seed,
-			InputPath:     relativePath(root, inputCase.Path),
+			InputPath:     relativePath(root, filepath.Join(workspace.Dir, "tools", "in", caseNumber+".txt")),
 			Score:         item.Score,
 			ExecutionTime: pahcer.ExecutionDuration(item.ExecutionTime),
 			Status:        status,

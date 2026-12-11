@@ -35,8 +35,15 @@ func executeTune(args []string) error {
 	id := f.String("study", "", "saved Study ID")
 	additional := f.Int("additional-trials", 0, "increase saved trial budget")
 	_ = f.Bool("best", true, "export best candidate including baseline")
+	var targets *distributionFlags
+	if action == "start" {
+		targets = registerDistributionFlags(f)
+	}
 	if e := f.Parse(args); e != nil {
 		return e
+	}
+	if targets != nil && !targets.distributed && (len(targets.workers) > 0 || (targets.includeLocal != nil && !*targets.includeLocal)) {
+		return fmt.Errorf("--workers または --no-local でリモートを指定する場合は --distributed が必要です")
 	}
 	cfg, e := config.Load(*cfgPath)
 	if e != nil {
@@ -95,13 +102,18 @@ func executeTune(args []string) error {
 				return e
 			}
 		}
-		s, e := m.Start(ctx, tuning.StartRequest{Solver: *solver, InputDir: *input, SourceHash: scan.Hash, Parameters: parameters, Trials: *trials, Threads: *threads, TimeoutMS: *timeout, Seed: *seed})
+		s, e := m.Start(ctx, tuning.StartRequest{
+			Solver: *solver, InputDir: *input, SourceHash: scan.Hash, Parameters: parameters,
+			Trials: *trials, Threads: *threads, TimeoutMS: *timeout, Seed: *seed,
+			Distributed: targets.distributed, WorkerIDs: targets.workers, IncludeLocal: targets.includeLocal,
+			ScheduleMode: targets.schedule, TimeScaling: targets.timeScaling,
+		})
 		if e != nil {
 			return e
 		}
 		*id = s.ID
 	case "resume":
-		s, e := m.Resume(ctx, *id, *additional)
+		s, e := m.Resume(ctx, *id, *additional, "")
 		if e != nil {
 			return e
 		}

@@ -22,6 +22,7 @@
 
   $: displayedStatistics = runStatistics ?? selectedRun
   $: hasStatistics = (displayedStatistics?.case_count ?? 0) > 0
+  $: hasWorkerNames = caseResults.some((item) => Boolean(item.worker_name))
   const duration = (value: number | undefined) => value == null ? '—' : formatDuration(value)
 
   let copyingSnapshot = false
@@ -52,7 +53,8 @@
         : left.execution_time_ns - right.execution_time_ns
     return caseSortDirection === 'asc' ? comparison : -comparison
   })
-  $: distributionCaseResults = scoreDistributionCaseResults(caseResults, filteredCaseResults)
+  $: scoredCases = caseResults.filter((item) => !runStatistics?.excluded_statuses?.includes(item.status))
+  $: distributionCaseResults = scoreDistributionCaseResults(scoredCases, filteredCaseResults)
 
   function sortCases(key: CaseSortKey) {
     if (caseSortKey === key) {
@@ -170,18 +172,19 @@
       <div><dt>中央値</dt><dd>{hasStatistics ? formatScore(displayedStatistics?.median_score) : '—'}</dd></div>
       <div><dt>標準偏差</dt><dd>{hasStatistics ? formatScore(displayedStatistics?.stddev_score) : '—'}</dd></div>
       <div><dt>平均時間</dt><dd>{hasStatistics ? duration(displayedStatistics?.average_execution_time_ns) : '—'}</dd></div>
-      <div><dt>ケース</dt><dd>{hasStatistics ? displayedStatistics?.case_count : '—'}</dd></div>
+      <div><dt>ケース</dt><dd>{displayedStatistics?.case_count ?? '—'}</dd></div>
     </dl>
   </section>
   <ScoreDistributionChart caseResults={distributionCaseResults} />
-  <FeatureScoreAnalysis {caseResults} {featureData} onSelectCase={selectCase} {onConfigureInputFormat} onFilteredCaseResultsChange={updateFilteredCaseResults} />
+  <FeatureScoreAnalysis caseResults={scoredCases} {featureData} onSelectCase={selectCase} {onConfigureInputFormat} onFilteredCaseResultsChange={updateFilteredCaseResults} />
   <div class="detail-grid">
-    <div class="panel case-panel"><div class="panel-header"><h2>ケース</h2><div class="case-panel-meta"><span class="count-badge">{caseResults.length}件</span></div></div><div class="case-table-wrap"><table><thead><tr><th aria-sort={caseSortAriaValue('name')}><button class="case-sort-button" type="button" aria-label={`${caseSortLabels.name}を${nextCaseSortDirection('name')}でソート`} onclick={() => sortCases('name')}>{caseSortLabels.name}<span class="case-sort-indicator" aria-hidden="true">{caseSortIndicator('name')}</span></button></th><th aria-sort={caseSortAriaValue('score')}><button class="case-sort-button" type="button" aria-label={`${caseSortLabels.score}を${nextCaseSortDirection('score')}でソート`} onclick={() => sortCases('score')}>{caseSortLabels.score}<span class="case-sort-indicator" aria-hidden="true">{caseSortIndicator('score')}</span></button></th><th aria-sort={caseSortAriaValue('time')}><button class="case-sort-button" type="button" aria-label={`${caseSortLabels.time}を${nextCaseSortDirection('time')}でソート`} onclick={() => sortCases('time')}>{caseSortLabels.time}<span class="case-sort-indicator" aria-hidden="true">{caseSortIndicator('time')}</span></button></th><th>状態</th></tr></thead><tbody>{#each displayedCaseResults as item}<tr class="case-row" class:selected={selectedCaseID === item.input_case_id} role="button" tabindex="0" aria-pressed={selectedCaseID === item.input_case_id} title="ビジュアライザでケースを表示" onclick={() => selectCase(item.input_case_id)} onkeydown={(event) => handleCaseRowKeydown(event, item.input_case_id)}><td class="mono">{item.input_case_id}</td><td class="score-cell">{item.score.toLocaleString()}</td><td class="mono muted-text">{formatDuration(item.execution_time_ns)}</td><td><span class="case-status {item.status}">{item.status === 'succeeded' ? 'OK' : statusLabel(item.status)}</span></td></tr>{/each}</tbody></table></div></div>
+    <div class="panel case-panel"><div class="panel-header"><h2>ケース</h2><div class="case-panel-meta"><span class="count-badge">{caseResults.length}件</span></div></div><div class="case-table-wrap"><table><thead><tr><th aria-sort={caseSortAriaValue('name')}><button class="case-sort-button" type="button" aria-label={`${caseSortLabels.name}を${nextCaseSortDirection('name')}でソート`} onclick={() => sortCases('name')}>{caseSortLabels.name}<span class="case-sort-indicator" aria-hidden="true">{caseSortIndicator('name')}</span></button></th><th aria-sort={caseSortAriaValue('score')}><button class="case-sort-button" type="button" aria-label={`${caseSortLabels.score}を${nextCaseSortDirection('score')}でソート`} onclick={() => sortCases('score')}>{caseSortLabels.score}<span class="case-sort-indicator" aria-hidden="true">{caseSortIndicator('score')}</span></button></th><th aria-sort={caseSortAriaValue('time')}><button class="case-sort-button" type="button" aria-label={`${caseSortLabels.time}を${nextCaseSortDirection('time')}でソート`} onclick={() => sortCases('time')}>{caseSortLabels.time}<span class="case-sort-indicator" aria-hidden="true">{caseSortIndicator('time')}</span></button></th>{#if hasWorkerNames}<th>計算資源</th>{/if}<th>状態</th></tr></thead><tbody>{#each displayedCaseResults as item}<tr class="case-row" class:selected={selectedCaseID === item.input_case_id} role="button" tabindex="0" aria-pressed={selectedCaseID === item.input_case_id} title="ビジュアライザでケースを表示" onclick={() => selectCase(item.input_case_id)} onkeydown={(event) => handleCaseRowKeydown(event, item.input_case_id)}><td class="mono">{item.input_case_id}</td><td class="score-cell">{item.score.toLocaleString()}</td><td class="mono muted-text">{formatDuration(item.execution_time_ns)}</td>{#if hasWorkerNames}<td class="mono muted-text">{item.worker_name || 'local'}</td>{/if}<td><span class="case-status {item.status}">{item.status === 'succeeded' ? 'OK' : statusLabel(item.status)}</span></td></tr>{/each}</tbody></table></div></div>
     <div class="visualizer-anchor" bind:this={visualizerAnchor}><VisualizerPanel {selectedRun} {caseResults} bind:selectedCaseID /></div>
   </div>
   <section class="artifact-panel">
     <header class="artifact-header">
-      <div class="artifact-tabs" role="tablist" aria-label="実行の成果物">
+      <div class="artifact-tabs" role="tablist" aria-label="実行の成果物" data-active={activeArtifact}>
+        <span class="artifact-tab-pill" aria-hidden="true"></span>
         <button class:active={activeArtifact === 'logs'} role="tab" aria-selected={activeArtifact === 'logs'} onclick={() => activeArtifact = 'logs'}>ログ</button>
         <button class:active={activeArtifact === 'source'} role="tab" aria-selected={activeArtifact === 'source'} onclick={() => activeArtifact = 'source'}>ソース</button>
       </div>
@@ -204,9 +207,10 @@
 
 <style>
   .run-title { display: flex; align-items: center; gap: 10px; }
-  .run-status-badge { padding: 3px 7px; color: var(--pencil); background: var(--paper-shade); border-radius: 3px; font: 11px var(--mono); }
-  .back-action { padding: 2px 0; color: var(--graphite); background: transparent; font-size: 12px; font-weight: 500; }
-  .back-action:hover { color: var(--selection); }
+  .run-status-badge { padding: 3px 9px; color: var(--pencil); background: var(--paper-shade); border-radius: var(--radius-pill); font: 11px var(--mono); }
+  .back-action { padding: 6px 10px; color: var(--graphite); background: transparent; border-radius: 8px; font-size: 12px; font-weight: 500; }
+  .back-action:hover { color: var(--selection); background: color-mix(in srgb, var(--selection) 9%, transparent); transform: translateX(-2px); }
+  .back-action:active { transform: translateX(-2px) scale(0.96); }
   .run-status-badge.succeeded { color: var(--pass); }
   .run-status-badge.failed { color: var(--failure); }
   .run-status-badge.running, .run-status-badge.queued { color: var(--selection); }
@@ -219,17 +223,38 @@
   .stats-directory { display: flex; align-items: baseline; gap: 8px; min-width: 0; font: 11px var(--mono); }
   .stats-directory span, .stats-directory small { color: var(--pencil); }
   .stats-directory small { overflow: hidden; max-width: 320px; text-overflow: ellipsis; white-space: nowrap; }
-  .run-summary { display: grid; grid-template-columns: repeat(5, 1fr); margin: 0; background: var(--paper); }
+  .run-summary { display: grid; grid-template-columns: repeat(5, 1fr); margin: 0; background: var(--paper); border-radius: 10px; box-shadow: 0 1px 2px rgba(28, 32, 36, .04); overflow: hidden; }
   .run-summary div { padding: 14px 16px; border-right: 1px solid var(--rule); }
   .run-summary div:last-child { border-right: 0; }
   .run-summary dt { color: var(--pencil); font-size: 11px; }
   .run-summary dd { margin: 7px 0 0; color: var(--graphite); font: 18px var(--mono); }
-  .artifact-panel { overflow: hidden; background: var(--paper); }
-  .artifact-header { display: flex; align-items: center; justify-content: space-between; min-height: 46px; padding: 0 16px; border-bottom: 1px solid var(--rule); }
-  .artifact-tabs { display: flex; align-self: stretch; gap: 4px; }
-  .artifact-tabs button { position: relative; padding: 0 12px; color: var(--pencil); background: transparent; font-size: 12px; }
-  .artifact-tabs button.active { color: var(--graphite); font-weight: 600; }
-  .artifact-tabs button.active::after { position: absolute; right: 10px; bottom: -1px; left: 10px; height: 2px; background: var(--selection); content: ''; }
+  .artifact-panel { overflow: hidden; background: var(--paper); border-radius: 10px; box-shadow: 0 1px 2px rgba(28, 32, 36, .04); }
+  .artifact-header { display: flex; align-items: center; justify-content: space-between; min-height: 48px; padding: 6px 16px; border-bottom: 1px solid var(--rule); }
+  .artifact-tabs {
+    position: relative;
+    display: inline-grid;
+    grid-template-columns: repeat(2, 72px);
+    padding: 3px;
+    background: var(--paper-shade);
+    border-radius: 999px;
+    box-shadow: inset 0 1px 2px rgba(28, 32, 36, .06);
+  }
+  .artifact-tab-pill {
+    position: absolute;
+    z-index: 0;
+    top: 3px;
+    bottom: 3px;
+    left: 3px;
+    width: 72px;
+    background: #fff;
+    border-radius: 999px;
+    box-shadow: 0 1px 4px rgba(28, 32, 36, .14);
+    transition: transform var(--dur-spring) var(--ease-spring);
+    pointer-events: none;
+  }
+  .artifact-tabs[data-active='source'] .artifact-tab-pill { transform: translateX(72px); }
+  .artifact-tabs button { position: relative; z-index: 1; height: 28px; padding: 0 10px; color: var(--pencil); background: transparent; border-radius: 999px; font-size: 12px; font-weight: 500; }
+  .artifact-tabs button.active { color: var(--selection); font-weight: 600; }
   .case-sort-button { display: inline-flex; align-items: center; gap: 5px; padding: 0; color: inherit; background: transparent; font: inherit; text-align: left; }
   .case-sort-button:hover { color: var(--selection); }
   .case-sort-indicator { color: var(--selection); }

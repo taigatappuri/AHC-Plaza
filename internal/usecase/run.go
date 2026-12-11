@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/taigatappuri/AHC-Plaza/internal/cases"
 	"github.com/taigatappuri/AHC-Plaza/internal/config"
+	"github.com/taigatappuri/AHC-Plaza/internal/distributed"
 	"github.com/taigatappuri/AHC-Plaza/internal/domain"
 	"github.com/taigatappuri/AHC-Plaza/internal/pahcer"
 	"github.com/taigatappuri/AHC-Plaza/internal/process"
@@ -132,6 +134,11 @@ func executeRun(ctx context.Context, request RunRequest, database *store.SQLiteS
 		projectDir = request.Prepared.ProjectDir
 		sourceTarget = request.Prepared.SourceTarget
 	}
+
+	if request.Distributed {
+		return executeDistributedRun(ctx, request, cfg, database, runID, runDir, solverPath, inputDir, toolsDir, settingFile, projectDir, sourceTarget, caseRunner, source, inputCases)
+	}
+
 	workspace, err := pahcer.PrepareWorkspace(runDir, source.SnapshotPath, toolsDir, settingFile, inputCases, pahcer.WorkspaceOptions{
 		Threads: request.Threads, CaseTimeoutMilliseconds: request.TimeoutMilliseconds, CaseRunner: caseRunner,
 		ProjectDir: projectDir, SourceTarget: sourceTarget,
@@ -189,12 +196,57 @@ func executeRun(ctx context.Context, request RunRequest, database *store.SQLiteS
 	runner := pahcer.NewRunner(request.PahcerBinary)
 	stdoutPath := filepath.Join(runDir, "logs", "stdout.log")
 	stderrPath := filepath.Join(runDir, "logs", "stderr.log")
+	var onStdoutLine func(string)
+	if request.OnProgress != nil {
+		totalCases := len(inputCases)
+		completedCases := 0
+		emitLocalProgress := func(status string) {
+			request.OnProgress(distributed.RunProgress{
+				TotalCases:     totalCases,
+				CompletedCases: completedCases,
+				ScheduleMode:   "local",
+				Workers: []distributed.WorkerProgressSummary{{
+					ID:             "local",
+					Name:           "ローカル",
+					IsLocal:        true,
+					Threads:        request.Threads,
+					SpeedFactor:    1.0,
+					TimeScale:      1.0,
+					AssignedCases:  totalCases,
+					CompletedCases: completedCases,
+					Status:         status,
+				}},
+			})
+		}
+		emitLocalProgress("preparing")
+		onStdoutLine = func(line string) {
+			trimmed := strings.TrimSpace(line)
+			if !strings.HasPrefix(trimmed, "{") {
+				return
+			}
+			var row struct {
+				Progress int `json:"progress"`
+			}
+			if err := json.Unmarshal([]byte(trimmed), &row); err != nil || row.Progress <= 0 {
+				return
+			}
+			next := row.Progress
+			if next > totalCases {
+				next = totalCases
+			}
+			if next > completedCases {
+				completedCases = next
+			}
+			emitLocalProgress("running")
+		}
+	}
 	processResult, runErr := runner.Run(ctx, pahcer.Request{
-		WorkingDir:  workspace.Dir,
-		SettingFile: workspace.SettingFile,
-		StdoutPath:  stdoutPath,
-		StderrPath:  stderrPath,
-		Timeout:     0,
+		WorkingDir:   workspace.Dir,
+		SettingFile:  workspace.SettingFile,
+		StdoutPath:   stdoutPath,
+		StderrPath:   stderrPath,
+		Timeout:      0,
+		OnStdoutLine: onStdoutLine,
 	})
 	finishedAt := time.Now().UTC()
 	run.FinishedAt = &finishedAt

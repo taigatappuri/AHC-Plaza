@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/taigatappuri/AHC-Plaza/internal/config"
+	"github.com/taigatappuri/AHC-Plaza/internal/distributed"
 	"github.com/taigatappuri/AHC-Plaza/internal/project"
 	"github.com/taigatappuri/AHC-Plaza/internal/server"
 	"github.com/taigatappuri/AHC-Plaza/internal/tuning"
@@ -26,6 +27,9 @@ import (
 var version = "0.1.0-dev"
 
 func main() {
+	if distributed.HandleAskpassIfInvoked() {
+		return
+	}
 	if err := execute(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		var commandErr *commandError
@@ -56,6 +60,10 @@ func execute(args []string) error {
 	}
 
 	switch args[0] {
+	case "worker":
+		return executeWorker(args[1:])
+	case "workers":
+		return executeWorkers(args[1:])
 	case "tune":
 		return executeTune(args[1:])
 	case "case-exec":
@@ -237,6 +245,7 @@ func executeRun(args []string) error {
 	pahcerBinary := flags.String("pahcer", "", "pahcer executable")
 	settingFile := flags.String("setting-file", "", "pahcer configuration file")
 	jsonOutput := flags.Bool("json", false, "output in JSON format")
+	targets := registerDistributionFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		return &commandError{Code: 2, Err: err}
 	}
@@ -244,7 +253,7 @@ func executeRun(args []string) error {
 		return &commandError{Code: 2, Err: fmt.Errorf("--solver is required")}
 	}
 
-	summary, err := usecase.ExecuteRun(context.Background(), usecase.RunRequest{
+	req := usecase.RunRequest{
 		ConfigPath:          *configPath,
 		Solver:              *solver,
 		InputDir:            *inputDir,
@@ -253,7 +262,15 @@ func executeRun(args []string) error {
 		Comment:             *comment,
 		PahcerBinary:        *pahcerBinary,
 		SettingFile:         *settingFile,
-	})
+		Distributed:         targets.distributed,
+		WorkerIDs:           targets.workers,
+		ScheduleMode:        targets.schedule,
+		IncludeLocal:        targets.includeLocal,
+		TimeScaling:         targets.timeScaling,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	summary, err := usecase.ExecuteRun(ctx, req)
 	if *jsonOutput {
 		if encodeErr := json.NewEncoder(os.Stdout).Encode(summary); encodeErr != nil {
 			return &commandError{Code: 4, Err: encodeErr}
@@ -279,6 +296,8 @@ func printUsage() {
   ahc-plaza doctor
   ahc-plaza run [OPTIONS]
   ahc-plaza gui [OPTIONS]
+  ahc-plaza worker [serve|clean] [OPTIONS]
+  ahc-plaza workers [list|add|setup|test|benchmark|remove|uninstall] [OPTIONS]
   ahc-plaza update
   ahc-plaza uninstall [--install-dir <DIR>]
   ahc-plaza --version`)

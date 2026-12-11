@@ -8,11 +8,14 @@
   import RunTable from './components/RunTable.svelte'
   import SettingsPage from './components/SettingsPage.svelte'
   import TuningPage from './components/TuningPage.svelte'
-  import { errorMessage, requestJSON, requestText } from './lib/api'
+  import WorkersPanel from './components/WorkersPanel.svelte'
+  import { errorMessage, HTTPError, requestJSON, requestText } from './lib/api'
+  import { comparisonPairHint, selectComparisonRuns } from './lib/comparison-runs'
   import { shortId, statusLabel } from './lib/formatters'
-  import type { CaseResult, Comparison, ConfigData, InputGenerateRequest, InputGenerateResult, InputGenerator, InputFeatureDefinition, Run, RunStatistics, Tab, TabDefinition, FeatureCondition, FeatureData } from './lib/types'
+  import type { CaseResult, Comparison, ConfigData, DraftCondition, InputGenerateRequest, InputGenerateResult, InputGenerator, InputFeatureDefinition, Run, RunProgress, RunStatistics, Tab, TabDefinition, FeatureCondition, FeatureData, WorkersState } from './lib/types'
 
   type RunDetailResponse = {
+    run: Run
     cases: CaseResult[]
     statistics: RunStatistics
     feature_data: FeatureData
@@ -22,6 +25,7 @@
   type RunStatusEvent = Partial<Pick<Run, 'run_number' | 'created_at'>> & {
     status: string
     error?: string
+    progress?: RunProgress
   }
 
   const applyRunStatus = (run: Run, status: RunStatusEvent): Run => ({
@@ -32,9 +36,13 @@
   })
 
   let activeTab: Tab = 'overview'
+  let navDirection: 'none' | 'forward' | 'backward' | 'push' | 'pop' = 'none'
+  let transitionEpoch = 0
   let runs: Run[] = []
   let runsRefreshing = false
+  let runListRequest = 0
   let includeTuning = false
+  let detailRequest: { id: string; open: boolean; controller: AbortController } | null = null
   let selectedRun: Run | null = null
   let caseResults: CaseResult[] = []
   let runStatistics: RunStatistics | null = null
@@ -45,7 +53,9 @@
   let configData: ConfigData | null = null
   let analysisFeatures: InputFeatureDefinition[] = []
   let comparison: Comparison | null = null
-  let comparing = false
+  let comparisonRequest: AbortController | null = null
+  let comparisonError = ''
+  let compareConditions: DraftCondition[] = []
   let message = ''
   let loading = false
   let solver = 'solver/main.cpp'
@@ -66,11 +76,18 @@
   let comment = ''
   let compareA = ''
   let compareB = ''
+  let keepComparisonSelection = false
+  $: if (activeTab !== 'compare' && (comparisonRequest || comparisonError)) invalidateComparison()
   let eventSource: EventSource | null = null
   let lastLogRefresh = 0
   let logRefreshInFlight = false
   let runQuery = ''
   let showingRunDetail = false
+  let workersState: WorkersState | null = null
+  let workersOpened = false
+  $: if (activeTab === 'workers') workersOpened = true
+  let executionTarget: 'local' | 'distributed_all' | 'distributed_remote' = 'local'
+  let runProgress: RunProgress | null = null
 
   const tabs: TabDefinition[] = [
     { id: 'overview', label: '実行', hint: '実行を開始' },
@@ -78,6 +95,7 @@
     { id: 'compare', label: '比較', hint: 'Runを比較' },
     { id: 'tuning', label: 'チューニング', hint: 'Optunaで定数を調整' },
     { id: 'input', label: '入力', hint: '入力ケースを生成' },
+    { id: 'workers', label: '計算資源', hint: '分散実行ノードを管理' },
     { id: 'settings', label: '設定', hint: 'プロジェクト設定を変更' }
   ]
 
@@ -87,36 +105,61 @@
     compare: '比較',
     input: '入力生成',
     tuning: 'チューニング',
+    workers: '計算資源',
     settings: '設定'
   })[activeTab]
+
+  $: enabledWorkerCount = workersState?.workers.filter((w) => w.enabled).length ?? 0
+  $: if (enabledWorkerCount === 0 && executionTarget === 'distributed_remote') {
+    executionTarget = 'local'
+  }
 
   $: analysisFeatures = configData ? [
     ...configData.input_format.variables.map((variable) => ({ ...variable, kind: 'position' as const })),
     ...configData.input_format.features.map((feature) => ({ name: feature.name, kind: 'cpp' as const, source: feature.source }))
   ] : []
 
-  async function loadRuns() {
-    runs = await requestJSON<Run[]>(`/api/runs?include_tuning=${includeTuning}`)
-    if (!compareA && runs[0]) compareA = runs[0].id
-    if (!compareB && runs[1]) compareB = runs[1].id
+  async function loadRuns(keepIDs: string[] = activeTab === 'compare' && keepComparisonSelection ? [compareA, compareB] : []) {
+    const request = ++runListRequest
+    const latestRuns = await requestJSON<Run[]>(`/api/runs?include_tuning=${includeTuning}`)
+    // 一覧の上限より古いRunも、比較に使用中なら詳細から統計を補う。
+    for (const id of keepIDs) {
+      if (!id || latestRuns.some(run => run.id === id)) continue
+      try {
+        const { run, statistics } = await requestJSON<RunDetailResponse>(`/api/runs/${encodeURIComponent(id)}`)
+        latestRuns.push({ ...run, ...statistics })
+      } catch (error) {
+        if (!(error instanceof HTTPError && error.status === 404)) throw error
+      }
+    }
+    if (request !== runListRequest) return
+    runs = latestRuns
+    const { a, b } = keepComparisonSelection
+      ? selectComparisonRuns(runs, compareA, compareB)
+      : selectComparisonRuns(runs)
+    if (a !== compareA || b !== compareB) {
+      invalidateComparison()
+      compareA = a
+      compareB = b
+    }
     if (selectedRun) {
       const latest = runs.find((run) => run.id === selectedRun?.id)
       if (latest) selectedRun = latest
     }
   }
 
-  async function openTuningRun(id: string) {
-    try { const response = await requestJSON<{run: Run}>(`/api/runs/${encodeURIComponent(id)}`); await openRunDetail(response.run) }
-    catch (error) { message = errorMessage(error) }
-  }
   async function compareTuningRuns(a: string, b: string) {
-    try {
-      includeTuning = true
-      await loadRuns()
-      for (const id of [a, b]) if (!runs.some(run => run.id === id)) { const response = await requestJSON<{run: Run}>(`/api/runs/${encodeURIComponent(id)}`); runs = [...runs, response.run] }
-      compareA = a; compareB = b; activeTab = 'compare'
-      await compareRuns(a, b)
-    } catch (error) { message = errorMessage(error) }
+    if (!a || !b || a === b) return
+    includeTuning = true
+    await loadRuns([a, b])
+    if (activeTab !== 'tuning') return
+    const hint = comparisonPairHint(runs, a, b)
+    if (hint) throw new Error(hint)
+    compareConditions = []
+    compareA = a
+    compareB = b
+    navigateTo('compare')
+    await compareRuns(a, b)
   }
   async function refreshRuns() {
     if (runsRefreshing) return
@@ -134,6 +177,10 @@
   async function loadConfig() {
     configData = await requestJSON<ConfigData>('/api/config')
     resetRunDefaults()
+  }
+
+  async function loadWorkers() {
+    workersState = await requestJSON<WorkersState>('/api/workers')
   }
 
   function resetRunDefaults() {
@@ -214,66 +261,116 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(config)
     })
+    const scoringChanged = configData?.score.include_invalid_cases !== saved.score.include_invalid_cases
     configData = saved
+    if (scoringChanged) {
+      invalidateComparison()
+      await loadRuns(keepComparisonSelection ? [compareA, compareB] : [])
+    }
     await loadSolvers()
     await loadInputDirectories()
     return saved
   }
 
-  async function selectRun(run: Run, navigate = true) {
-    selectedRun = run
-    runStatistics = null
-    featureData = null
-    source = ''
-    runError = ''
-    const encodedRunID = encodeURIComponent(run.id)
-    const detail = await requestJSON<RunDetailResponse>(`/api/runs/${encodedRunID}`)
-    caseResults = detail.cases
-    runStatistics = detail.statistics
-    featureData = detail.feature_data
-    runError = detail.result?.error ?? ''
-    source = await requestText(`/api/runs/${encodedRunID}/source`).catch(() => '')
-    logs = await requestJSON<RunLogs>(`/api/runs/${encodedRunID}/logs`)
-    if (navigate) activeTab = 'detail'
+  async function loadRunDetail(id: string, open: boolean) {
+    detailRequest?.controller.abort()
+    const controller = new AbortController()
+    detailRequest = { id, open, controller }
+    const path = `/api/runs/${encodeURIComponent(id)}`
+    try {
+      const [detail, snapshot, latestLogs] = await Promise.all([
+        requestJSON<RunDetailResponse>(path, { signal: controller.signal }),
+        requestText(`${path}/source`, true, controller.signal).catch(() => ''),
+        requestJSON<RunLogs>(`${path}/logs`, { signal: controller.signal })
+      ])
+      if (controller.signal.aborted) return
+      selectedRun = detail.run
+      caseResults = detail.cases
+      runStatistics = detail.statistics
+      featureData = detail.feature_data
+      runError = detail.result?.error ?? ''
+      source = snapshot
+      logs = latestLogs
+      if (open) {
+        navDirection = 'push'
+        showingRunDetail = true
+        activeTab = 'detail'
+        transitionEpoch += 1
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) message = errorMessage(error)
+    } finally {
+      if (detailRequest?.controller === controller) detailRequest = null
+    }
   }
 
-  async function openRunDetail(run: Run) {
-    try {
-      await selectRun(run, false)
-      showingRunDetail = true
-      activeTab = 'detail'
-    } catch (error) {
-      message = errorMessage(error)
+  function navigateTo(nextTab: Tab, detailOpen?: boolean) {
+    detailRequest?.controller.abort()
+    detailRequest = null
+    const prevIdx = tabs.findIndex((t) => t.id === activeTab)
+    const nextIdx = tabs.findIndex((t) => t.id === nextTab)
+    if (nextTab === activeTab && detailOpen !== undefined && detailOpen !== showingRunDetail) {
+      navDirection = detailOpen ? 'push' : 'pop'
+      showingRunDetail = detailOpen
+      transitionEpoch += 1
+      return
     }
+    if (nextTab !== activeTab) {
+      navDirection = nextIdx >= prevIdx ? 'forward' : 'backward'
+      activeTab = nextTab
+      if (detailOpen !== undefined) showingRunDetail = detailOpen
+      transitionEpoch += 1
+    }
+  }
+
+  function openRunDetail(run: Run) {
+    return loadRunDetail(run.id, true)
   }
 
   async function refreshLogs(runId: string) {
     const now = Date.now()
-    if (logRefreshInFlight || now - lastLogRefresh < 1000) return
+    if (selectedRun?.id !== runId || detailRequest || logRefreshInFlight || now - lastLogRefresh < 1000) return
     logRefreshInFlight = true
     lastLogRefresh = now
     try {
-      if (selectedRun?.id === runId) logs = await requestJSON<RunLogs>(`/api/runs/${encodeURIComponent(runId)}/logs`)
+      const latestLogs = await requestJSON<RunLogs>(`/api/runs/${encodeURIComponent(runId)}/logs`)
+      if (selectedRun?.id === runId && !detailRequest) logs = latestLogs
     } finally {
       logRefreshInFlight = false
     }
   }
 
   async function startRun() {
+    if (loading) return
     loading = true
+    runProgress = null
     message = ''
+    const distributed = executionTarget !== 'local'
+    const includeLocal = executionTarget === 'distributed_all'
     try {
       const result = await requestJSON<{ run_id: string; status: string }>('/api/runs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ solver, input_dir: inputDir, threads, timeout_ms: timeoutMilliseconds, comment })
+        body: JSON.stringify({
+          solver,
+          input_dir: inputDir,
+          threads,
+          timeout_ms: timeoutMilliseconds,
+          comment,
+          distributed,
+          include_local: distributed ? includeLocal : undefined,
+          schedule_mode: distributed ? workersState?.settings.default_schedule_mode : undefined,
+          time_scaling: distributed ? workersState?.settings.time_scaling : undefined
+        })
       })
       message = `Run ${shortId(result.run_id)} を開始`
-      await loadRuns()
       eventSource?.close()
-      eventSource = new EventSource(`/api/runs/${result.run_id}/events`)
-      eventSource.addEventListener('status', async (event) => {
+      const stream = new EventSource(`/api/runs/${result.run_id}/events`)
+      eventSource = stream
+      stream.addEventListener('status', async (event) => {
+        if (eventSource !== stream) return
         const status = JSON.parse((event as MessageEvent).data) as RunStatusEvent
+        if (status.progress) runProgress = status.progress
         message = status.error
           ? `Run ${shortId(result.run_id)}: ${status.error}`
           : `Run ${shortId(result.run_id)}: ${statusLabel(status.status)}`
@@ -282,20 +379,40 @@
         if (selectedRun && selectedRun.id === result.run_id) {
           selectedRun = applyRunStatus(selectedRun, status)
         }
-        await refreshLogs(result.run_id)
-        if (['succeeded', 'partial', 'failed', 'cancelled'].includes(status.status)) {
-          await loadRuns()
-          const current = runs.find((item) => item.id === result.run_id)
-          if (current) await selectRun(current, false)
-          eventSource?.close()
-          eventSource = null
-          loading = false
+        const finished = ['succeeded', 'partial', 'failed', 'cancelled'].includes(status.status)
+        if (finished) stream.close()
+        try {
+          if (finished || (!runs.some(item => item.id === result.run_id) && status.status !== 'queued')) await loadRuns()
+          if (eventSource !== stream) return
+          if (finished) {
+            const current = runs.find(item => item.id === result.run_id)
+            if (current && detailRequest?.id === current.id) {
+              await loadRunDetail(current.id, detailRequest.open)
+            } else if (current && !detailRequest && selectedRun?.id === current.id) {
+              await loadRunDetail(current.id, false)
+            }
+          } else {
+            await refreshLogs(result.run_id)
+          }
+        } catch (error) {
+          if (eventSource === stream) message = errorMessage(error)
+        } finally {
+          if (finished && eventSource === stream) {
+            eventSource = null
+            loading = false
+            runProgress = null
+          }
         }
       })
-      eventSource.onerror = () => {
-        eventSource?.close()
-        eventSource = null
-        loading = false
+      stream.onerror = () => {
+        if (eventSource !== stream) return
+        if (stream.readyState === EventSource.CLOSED) {
+          eventSource = null
+          loading = false
+          message = '実行状況を取得できません。履歴からRunを確認してください。'
+        } else {
+          message = '実行状況に再接続しています…'
+        }
       }
     } catch (error) {
       message = errorMessage(error)
@@ -304,10 +421,11 @@
   }
 
   async function cancelRun() {
-    if (!selectedRun) return
+    const runID = selectedRun?.id
+    if (!runID) return
     try {
-      await requestJSON<{ run_id: string; status: string }>(`/api/runs/${encodeURIComponent(selectedRun.id)}/cancel`, { method: 'POST' })
-      message = `停止要求: ${shortId(selectedRun.id)}`
+      await requestJSON<{ run_id: string; status: string }>(`/api/runs/${encodeURIComponent(runID)}/cancel`, { method: 'POST' })
+      message = `停止要求: ${shortId(runID)}`
     } catch (error) {
       message = errorMessage(error)
     }
@@ -320,35 +438,53 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ comment })
     })
-    selectedRun = updated
+    if (selectedRun?.id === updated.id) selectedRun = { ...selectedRun, comment: updated.comment }
     runs = runs.map((run) => run.id === updated.id ? { ...run, comment: updated.comment } : run)
     message = 'コメントを更新しました'
   }
 
   async function configureInputFormat() {
-    activeTab = 'settings'
+    navigateTo('settings')
     await tick()
     document.getElementById('config-input-format')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
-  async function compareRuns(runA = compareA, runB = compareB, conditions: FeatureCondition[] = []) {
+  function invalidateComparison() {
+    comparisonRequest?.abort()
+    comparisonRequest = null
     comparison = null
-    comparing = true
+    comparisonError = ''
+  }
+
+  function editComparison() {
+    keepComparisonSelection = true
+    invalidateComparison()
+  }
+
+  async function compareRuns(runA: string, runB: string, conditions: FeatureCondition[] = []) {
+    invalidateComparison()
+    if (comparisonPairHint(runs, runA, runB)) return
+    keepComparisonSelection = true
+    const request = new AbortController()
+    comparisonRequest = request
     try {
-      comparison = await requestJSON<Comparison>('/api/compare', {
+      const result = await requestJSON<Comparison>('/api/compare', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: request.signal,
         body: JSON.stringify({ run_a: runA, run_b: runB, conditions })
       })
+      if (!request.signal.aborted && result.run_a === compareA && result.run_b === compareB) comparison = result
     } catch (error) {
-      message = errorMessage(error)
+      if (!request.signal.aborted) comparisonError = errorMessage(error)
     } finally {
-      comparing = false
+      if (comparisonRequest === request) comparisonRequest = null
     }
   }
 
   void loadRuns().catch((error) => { message = errorMessage(error) })
   void loadConfig().catch((error) => { message = errorMessage(error) })
+  void loadWorkers().catch((error) => { message = errorMessage(error) })
   void loadSolvers().catch((error) => { solverError = errorMessage(error) })
   void loadInputDirectories().catch((error) => { inputDirectoryError = errorMessage(error) })
   void loadInputGenerators()
@@ -359,12 +495,14 @@
     {tabs}
     activeTab={activeTab}
     problem={configData?.project.problem ?? ''}
-    onNavigate={(tab) => { activeTab = tab; if (tab === 'detail') showingRunDetail = false }}
+    onNavigate={(tab) => navigateTo(tab, tab === 'detail' ? false : undefined)}
   />
 
   <main class="main-content">
     <header class="page-heading">
-      <h1>{currentPageTitle}</h1>
+      {#key currentPageTitle}
+        <h1 class="heading-swap">{currentPageTitle}</h1>
+      {/key}
       {#if activeTab === 'compare' || (activeTab === 'detail' && !showingRunDetail)}
         <button class="context-action" type="button" onclick={refreshRuns} disabled={runsRefreshing}>{runsRefreshing ? '更新中…' : '更新'}</button>
       {/if}
@@ -373,28 +511,44 @@
     <div>
       {#if message}<div class="notice">{message}</div>{/if}
 
-      {#if activeTab === 'overview'}
-        <RunCommand bind:solver {solvers} {solverLoading} {solverError} onRefreshSolvers={loadSolvers} {inputDirectories} inputRoot={configData?.execution.default_input_dir ?? 'ahc-plaza/inputs'} {inputDirectoryLoading} {inputDirectoryError} onRefreshInputDirectories={loadInputDirectories} bind:inputDir bind:threads bind:timeoutMilliseconds bind:comment {loading} defaultsAvailable={configData !== null} onResetDefaults={resetRunDefaults} onSubmit={startRun} />
-        <section class="recent-runs">
-          <header class="section-heading"><h2>直近の実行履歴</h2><button class="context-action" type="button" onclick={refreshRuns} disabled={runsRefreshing}>{runsRefreshing ? '更新中…' : '更新'}</button></header>
-          <RunTable runs={runs.slice(0, 5)} selectedRunId={selectedRun?.id ?? ''} compact onSelect={openRunDetail} />
-        </section>
+      {#if activeTab !== 'workers'}
+        {#key `${activeTab}:${activeTab === 'detail' ? showingRunDetail : ''}:${transitionEpoch}`}
+          <div class="view-stage" class:dir-forward={navDirection === 'forward'} class:dir-backward={navDirection === 'backward'} class:dir-push={navDirection === 'push'} class:dir-pop={navDirection === 'pop'}>
+            {#if activeTab === 'overview'}
+              <RunCommand bind:solver {solvers} {solverLoading} {solverError} onRefreshSolvers={loadSolvers} {inputDirectories} inputRoot={configData?.execution.default_input_dir ?? 'ahc-plaza/inputs'} {inputDirectoryLoading} {inputDirectoryError} onRefreshInputDirectories={loadInputDirectories} bind:inputDir bind:threads bind:timeoutMilliseconds bind:comment bind:executionTarget {enabledWorkerCount} scheduleMode={workersState?.settings.default_schedule_mode ?? 'deterministic'} timeScaling={workersState?.settings.time_scaling ?? false} {runProgress} {loading} defaultsAvailable={configData !== null} onConfigureWorkers={() => navigateTo('workers')} onResetDefaults={resetRunDefaults} onSubmit={startRun} />
+              <section class="recent-runs">
+                <header class="section-heading"><h2>直近の実行履歴</h2><button class="context-action" type="button" onclick={refreshRuns} disabled={runsRefreshing}>{runsRefreshing ? '更新中…' : '更新'}</button></header>
+                <RunTable runs={runs.slice(0, 5)} objective={configData?.project.objective ?? 'max'} compact onSelect={openRunDetail} />
+              </section>
 
-      {:else if activeTab === 'tuning'}
-        <TuningPage {solvers} objective={configData?.project.objective ?? 'max'} onOpenRun={openTuningRun} onCompare={compareTuningRuns} />
-      {:else if activeTab === 'input'}
-        <InputCreatePage generators={inputGenerators} {inputGeneratorLoading} error={inputGeneratorError} result={inputGenerationResult} defaultOutputDir={configData?.execution.default_input_dir ?? 'ahc-plaza/inputs'} loading={inputGenerating} onGenerate={generateInputCases} />
-      {:else if activeTab === 'detail'}
-        {#if showingRunDetail}
-          <RunDetail {selectedRun} {caseResults} {runStatistics} {featureData} {source} {logs} {runError} onCancel={cancelRun} onBack={() => showingRunDetail = false} onUpdateComment={updateRunComment} onConfigureInputFormat={configureInputFormat} />
-        {:else}
-          <label class="history-tuning-toggle"><input type="checkbox" bind:checked={includeTuning} onchange={refreshRuns} /> チューニング時の実行も含む</label>
-          <RunTable bind:query={runQuery} {runs} selectedRunId={selectedRun?.id ?? ''} onSelect={openRunDetail} />
-        {/if}
-      {:else if activeTab === 'compare'}
-        <ComparePage bind:compareA bind:compareB {runs} {comparison} features={analysisFeatures} objective={configData?.project.objective ?? 'max'} loading={comparing} onCompare={compareRuns} onInvalidate={() => comparison = null} onConfigureInputFormat={configureInputFormat} />
-      {:else}
-        <SettingsPage {configData} onSave={saveConfig} />
+            {:else if activeTab === 'tuning'}
+              <TuningPage {solvers} {workersState} objective={configData?.project.objective ?? 'max'} onOpenRun={(id) => loadRunDetail(id, true)} onCompare={compareTuningRuns} />
+            {:else if activeTab === 'input'}
+              <InputCreatePage generators={inputGenerators} {inputGeneratorLoading} error={inputGeneratorError} result={inputGenerationResult} defaultOutputDir={configData?.execution.default_input_dir ?? 'ahc-plaza/inputs'} loading={inputGenerating} onGenerate={generateInputCases} />
+            {:else if activeTab === 'detail'}
+              {#if showingRunDetail}
+                <RunDetail {selectedRun} {caseResults} {runStatistics} {featureData} {source} {logs} {runError} onCancel={cancelRun} onBack={() => navigateTo('detail', false)} onUpdateComment={updateRunComment} onConfigureInputFormat={configureInputFormat} />
+              {:else}
+                <label class="history-tuning-toggle"><input type="checkbox" bind:checked={includeTuning} onchange={refreshRuns} /> チューニング時の実行も含む</label>
+                <RunTable bind:query={runQuery} {runs} objective={configData?.project.objective ?? 'max'} onSelect={openRunDetail} />
+              {/if}
+            {:else if activeTab === 'compare'}
+              <ComparePage bind:compareA bind:compareB bind:conditions={compareConditions} {runs} {comparison} error={comparisonError} features={analysisFeatures} objective={configData?.project.objective ?? 'max'} loading={comparisonRequest !== null} onCompare={compareRuns} onInvalidate={editComparison} onConfigureInputFormat={configureInputFormat} />
+            {:else if activeTab === 'settings'}
+              <SettingsPage {configData} onSave={saveConfig} />
+            {/if}
+          </div>
+        {/key}
+      {/if}
+      {#if workersOpened}
+        <div
+          hidden={activeTab !== 'workers'}
+          class="view-stage"
+          class:dir-forward={activeTab === 'workers' && navDirection === 'forward'}
+          class:dir-backward={activeTab === 'workers' && navDirection === 'backward'}
+        >
+          <WorkersPanel {workersState} onRefresh={loadWorkers} />
+        </div>
       {/if}
     </div>
   </main>

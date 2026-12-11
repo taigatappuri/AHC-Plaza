@@ -204,14 +204,10 @@ func (m *Manager) Usage(id string) int64 {
 		return 0
 	}
 	total := directorySize(dir)
-	ts, _ := m.Store.Trials(context.Background(), id, 0, 10000)
-	s, e := m.Store.GetStudy(context.Background(), id)
+	// 再試行前のRunもディスクに残るため、Studyに所属する全Runを集計する。
+	ids, e := m.Store.TuningRunIDs(context.Background(), id)
 	if e != nil {
 		return total
-	}
-	ids := []string{s.BaselineRun}
-	for _, t := range ts {
-		ids = append(ids, t.RunID)
 	}
 	for _, id := range ids {
 		if id == "" {
@@ -271,4 +267,14 @@ func (m *Manager) LiveStudy(s domain.TuningStudy) (domain.TuningStudy, bool) {
 		s.Status = "stopping"
 	}
 	return s, true
+}
+
+func (m *Manager) LiveProgress(id string) *TrialProgress {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a := m.active[id]
+	if a == nil {
+		return nil
+	}
+	return cloneTrialProgress(a.trialProgress)
 }

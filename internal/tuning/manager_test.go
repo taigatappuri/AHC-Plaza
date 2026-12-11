@@ -54,7 +54,7 @@ func TestInspectBuildAcceptsArbitraryPipelineAndInfersSource(t *testing.T) {
 				os.MkdirAll(filepath.Dir(path), 0755)
 				os.WriteFile(path, []byte(name), 0755)
 			}
-			inspection, err := inspectBuild(context.Background(), setting, project, tc.selected, tc.explicit)
+			inspection, err := inspectBuild(context.Background(), setting, project, tc.selected, tc.explicit, true)
 			if tc.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 					t.Fatalf("want %q, got %v", tc.wantError, err)
@@ -86,8 +86,44 @@ func TestInspectBuildRequiresTestSteps(t *testing.T) {
 	os.WriteFile(filepath.Join(root, "main.cpp"), []byte("x"), 0644)
 	setting := filepath.Join(root, "p.toml")
 	os.WriteFile(setting, []byte("[[test.compile_steps]]\nprogram=\"make\"\n"), 0644)
-	if _, err := inspectBuild(context.Background(), setting, root, "main.cpp", ""); err == nil || !strings.Contains(err.Error(), "test_steps") {
+	if _, err := inspectBuild(context.Background(), setting, root, "main.cpp", "", true); err == nil || !strings.Contains(err.Error(), "test_steps") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestRejectedResumeKeepsStoredStudy(t *testing.T) {
+	root := t.TempDir()
+	db, err := store.OpenSQLite(filepath.Join(root, "studies.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	study := domain.TuningStudy{ID: "finished", Status: "completed", Trials: 1, Completed: 1}
+	m := &Manager{Root: root, Store: db, active: map[string]*activity{"running": {}}}
+	if err := m.save(&study); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := m.Resume(ctx, study.ID, 3, ""); err == nil || !strings.Contains(err.Error(), "実行中") {
+			t.Fatalf("別のStudyの実行中に再開した結果: %v", err)
+		}
+	}
+
+	// 条件の検証中に終了要求が届いた場合も、追加試行数は保存しない。
+	delete(m.active, "running")
+	m.BeginShutdown()
+	proposed := study
+	proposed.Trials += 3
+	proposed.Status = "preparing"
+	if _, err := m.launch(proposed, Manifest{}); err == nil {
+		t.Fatal("終了処理中に起動しました")
+	}
+
+	got, err := db.GetStudy(ctx, study.ID)
+	if err != nil || got.Trials != 1 || got.Status != "completed" || got.Error != "" || !got.UpdatedAt.Equal(study.UpdatedAt) {
+		t.Fatalf("拒否した再開でStudyが変化しました: %+v, %v", got, err)
 	}
 }
 
@@ -370,12 +406,12 @@ func TestInspectBuildFingerprintChangesWithExecutable(t *testing.T) {
 	os.WriteFile(filepath.Join(project, "main.cpp"), []byte("int main(){}"), 0600)
 	setting := filepath.Join(project, "pahcer.toml")
 	os.WriteFile(setting, []byte("[[test.compile_steps]]\nprogram=\"make\"\n[[test.test_steps]]\nprogram=\"./main\"\nstdin=\"in\"\n"), 0600)
-	first, err := inspectBuild(context.Background(), setting, project, "main.cpp", "")
+	first, err := inspectBuild(context.Background(), setting, project, "main.cpp", "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(bin, "make"), []byte("second"), 0700)
-	second, err := inspectBuild(context.Background(), setting, project, "main.cpp", "")
+	second, err := inspectBuild(context.Background(), setting, project, "main.cpp", "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -508,5 +544,38 @@ func TestPendingAskReconcilesExistingTrial(t *testing.T) {
 	if e != nil || len(saved) != 1 || saved[0].RunID != "already-evaluated" || !saved[0].Delivered {
 		b, _ := json.Marshal(saved)
 		t.Fatal(string(b), e)
+	}
+}
+
+func TestRemoteOnlyBuildInspectionWithoutLocalToolchain(t *testing.T) {
+	project := t.TempDir()
+	t.Setenv("PATH", t.TempDir())
+	setting := filepath.Join(project, "pahcer_config.toml")
+	pipeline := "[[test.compile_steps]]\nprogram='g++'\nargs=['src/main.cpp']\n[[test.test_steps]]\nprogram='./solver'\nstdin='tools/in/{SEED04}.txt'\n"
+	if err := os.WriteFile(setting, []byte(pipeline), 0600); err != nil {
+		t.Fatal(err)
+	}
+	includeLocal := false
+	request := StartRequest{Distributed: true, IncludeLocal: &includeLocal}
+	inspection, err := inspectBuild(context.Background(), setting, project, "src/main.cpp", "", request.usesLocalWorker())
+	if err != nil || inspection.SourceTarget != "src/main.cpp" || len(inspection.Tools) != 0 {
+		t.Fatalf("リモート用のビルド設定を解決できません: %+v, %v", inspection, err)
+	}
+	manifest := Manifest{
+		Request: request, Prepared: usecase.PreparedRun{SourceTarget: "src/main.cpp"},
+		Tools: map[string]string{"runner:pahcer": "旧版で記録した親機の実行ファイル"},
+	}
+	if err := verifyBuildCompatibility(manifest, inspection); err != nil {
+		t.Fatalf("リモート専用の再開で親機のツールを要求しました: %v", err)
+	}
+	includeLocal = true
+	if _, err := inspectBuild(context.Background(), setting, project, "src/main.cpp", "", request.usesLocalWorker()); err == nil {
+		t.Fatal("親機も参加するときにコンパイラが見つからない状態を見逃しました")
+	}
+	if err := os.WriteFile(setting, []byte(strings.Replace(pipeline, "'g++'", "'../outside'", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inspectBuild(context.Background(), setting, project, "src/main.cpp", "", false); err == nil {
+		t.Fatal("ワークスペース外の相対コマンドを受け付けました")
 	}
 }

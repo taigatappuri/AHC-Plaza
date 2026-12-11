@@ -47,8 +47,8 @@
   <header>
     <h4>スコア分布</h4>
     <div class="histogram-legend">
-      <span class="run-a"><i>A</i>Run A · 平均 {formatScore(comparison.mean_a)}</span>
-      <span class="run-b"><i>B</i>Run B · 平均 {formatScore(comparison.mean_b)}</span>
+      <span class="run-a"><i>A</i>Run A (平均 {formatScore(comparison.mean_a)})</span>
+      <span class="run-b"><i>B</i>Run B (平均 {formatScore(comparison.mean_b)})</span>
     </div>
   </header>
   {#if histogram}
@@ -56,8 +56,8 @@
       <svg viewBox="0 0 1000 220" role="img" aria-label="Run AとRun Bのスコア分布">
         <line class="histogram-axis" x1={plotLeft} x2={plotRight} y1={plotBottom} y2={plotBottom}></line>
         {#each histogram.bins as bin, index}
-          <rect class="histogram-bar run-a" x={plotLeft + index * slotWidth + 1} y={plotBottom - (bin.countA / maxCount) * (plotBottom - plotTop)} width={Math.max(1, slotWidth - 2)} height={(bin.countA / maxCount) * (plotBottom - plotTop)}><title>Run A · {formatScore(bin.start)} ～ {formatScore(bin.end)}: {bin.countA}件</title></rect>
-          <rect class="histogram-bar run-b" x={plotLeft + index * slotWidth + 1} y={plotBottom - (bin.countB / maxCount) * (plotBottom - plotTop)} width={Math.max(1, slotWidth - 2)} height={(bin.countB / maxCount) * (plotBottom - plotTop)}><title>Run B · {formatScore(bin.start)} ～ {formatScore(bin.end)}: {bin.countB}件</title></rect>
+          <rect class="histogram-bar run-a" x={plotLeft + index * slotWidth + 1} y={plotBottom - (bin.countA / maxCount) * (plotBottom - plotTop)} width={Math.max(1, slotWidth - 2)} height={(bin.countA / maxCount) * (plotBottom - plotTop)}><title>Run A ({formatScore(bin.start)} ～ {formatScore(bin.end)}): {bin.countA}件</title></rect>
+          <rect class="histogram-bar run-b" x={plotLeft + index * slotWidth + 1} y={plotBottom - (bin.countB / maxCount) * (plotBottom - plotTop)} width={Math.max(1, slotWidth - 2)} height={(bin.countB / maxCount) * (plotBottom - plotTop)}><title>Run B ({formatScore(bin.start)} ～ {formatScore(bin.end)}): {bin.countB}件</title></rect>
         {/each}
         <line class="histogram-mean run-a" x1={meanX(comparison.mean_a)} x2={meanX(comparison.mean_a)} y1={plotTop} y2={plotBottom}></line>
         <line class="histogram-mean run-b" x1={meanX(comparison.mean_b)} x2={meanX(comparison.mean_b)} y1={plotTop} y2={plotBottom}></line>

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/taigatappuri/AHC-Plaza/internal/config"
+	"github.com/taigatappuri/AHC-Plaza/internal/distributed"
 	"github.com/taigatappuri/AHC-Plaza/internal/domain"
 	"github.com/taigatappuri/AHC-Plaza/internal/store"
 	"github.com/taigatappuri/AHC-Plaza/internal/tuning/params"
@@ -31,15 +32,26 @@ var ErrSourceChanged = errors.New("ソースが変更されています。再検
 const caseExecCompatibilityVersion = 1
 
 type StartRequest struct {
-	Solver     string             `json:"solver"`
-	InputDir   string             `json:"input_dir"`
-	SourceHash string             `json:"source_hash"`
-	Parameters []params.Parameter `json:"parameters"`
-	Trials     int                `json:"trials"`
-	Threads    int                `json:"threads"`
-	TimeoutMS  int                `json:"timeout_ms"`
-	Seed       int                `json:"seed"`
+	WorkersConfigPath string             `json:"-"`
+	Solver            string             `json:"solver"`
+	InputDir          string             `json:"input_dir"`
+	SourceHash        string             `json:"source_hash"`
+	Parameters        []params.Parameter `json:"parameters"`
+	Trials            int                `json:"trials"`
+	Threads           int                `json:"threads"`
+	TimeoutMS         int                `json:"timeout_ms"`
+	Seed              int                `json:"seed"`
+	Distributed       bool               `json:"distributed,omitempty"`
+	IncludeLocal      *bool              `json:"include_local,omitempty"`
+	WorkerIDs         []string           `json:"worker_ids,omitempty"`
+	ScheduleMode      string             `json:"schedule_mode,omitempty"`
+	TimeScaling       *bool              `json:"time_scaling,omitempty"`
 }
+
+func (r StartRequest) usesLocalWorker() bool {
+	return !r.Distributed || r.IncludeLocal == nil || *r.IncludeLocal
+}
+
 type Manifest struct {
 	Python           string              `json:"python"`
 	Optuna           string              `json:"optuna"`
@@ -56,13 +68,27 @@ type Manifest struct {
 	Parameters       []params.Parameter  `json:"parameters"`
 	Files            map[string]string   `json:"files"`
 	Tools            map[string]string   `json:"tools"`
+
+	WorkerSettings distributed.WorkerSettings `json:"worker_settings,omitempty"`
 }
+// TrialProgress は現在評価中の基準Runまたは候補Trialにおけるテストケース進捗です。
+type TrialProgress struct {
+	IsBaseline     bool                                `json:"is_baseline"`
+	TrialNumber    *int                                `json:"trial_number,omitempty"`
+	RunID          string                              `json:"run_id"`
+	Phase          string                              `json:"phase"`
+	CompletedCases int                                 `json:"completed_cases"`
+	TotalCases     int                                 `json:"total_cases"`
+	Workers        []distributed.WorkerProgressSummary `json:"workers,omitempty"`
+}
+
 type activity struct {
-	cancel       context.CancelFunc
-	pause        atomic.Bool
-	done         chan struct{}
-	started      time.Time
-	priorElapsed float64
+	cancel        context.CancelFunc
+	pause         atomic.Bool
+	done          chan struct{}
+	started       time.Time
+	priorElapsed  float64
+	trialProgress *TrialProgress
 }
 type Manager struct {
 	operationMu               sync.Mutex
@@ -198,15 +224,16 @@ func (m *Manager) Start(ctx context.Context, r StartRequest) (domain.TuningStudy
 	if r.Trials < 1 || r.Trials > 10000 || r.Threads < 0 || r.Threads > 256 || r.TimeoutMS < 0 || r.Seed < 0 || uint64(r.Seed) > 4294967295 {
 		return s, fmt.Errorf("試行数(1〜10000)・並列数・タイムアウト・seedを確認してください")
 	}
-	m.mu.Lock()
-	unavailable := m.closed || len(m.active) > 0
-	m.mu.Unlock()
-	if unavailable {
+	if !m.CanLaunch() {
 		return s, fmt.Errorf("別のStudyが実行中または終了中です")
 	}
 	info := bundled.Status(m.Root)
 	if !info.Available {
 		return s, fmt.Errorf("Python環境を同梱した配布ビルドが必要です")
+	}
+	workerSettings, e := r.resolveWorkers(false)
+	if e != nil {
+		return s, e
 	}
 	scan, e := m.Scan(r.Solver)
 	if e != nil {
@@ -219,7 +246,7 @@ func (m *Manager) Start(ctx context.Context, r StartRequest) (domain.TuningStudy
 	if e != nil {
 		return s, e
 	}
-	if r.Threads == 0 {
+	if r.Threads == 0 && r.usesLocalWorker() {
 		r.Threads = min(4, max(1, (runtime.NumCPU()+1)/2))
 	}
 	id, e := usecase.NewRunID()
@@ -246,7 +273,7 @@ func (m *Manager) Start(ctx context.Context, r StartRequest) (domain.TuningStudy
 	if r.TimeoutMS < 1 || r.TimeoutMS > 86400000 {
 		return s, fmt.Errorf("タイムアウトは1〜86400000 msです")
 	}
-	inspection, e := inspectBuild(ctx, p.SettingFile, p.ProjectDir, r.Solver, p.Config.File.Tuning.SourceTarget)
+	inspection, e := inspectBuild(ctx, p.SettingFile, p.ProjectDir, r.Solver, p.Config.File.Tuning.SourceTarget, r.usesLocalWorker())
 	if e != nil {
 		return s, e
 	}
@@ -261,6 +288,7 @@ func (m *Manager) Start(ctx context.Context, r StartRequest) (domain.TuningStudy
 	p.CompilerVersion = "see tuning manifest v3"
 	p.PahcerVersion = "see tuning manifest v3"
 	manifest := Manifest{Python: info.Python, Optuna: info.Optuna, ParserVersion: params.Version, ObjectiveVersion: "raw-mean-v1", CaseExecVersion: caseExecCompatibilityVersion, Version: 3, WorkerHash: workerHash(), RuntimeHash: info.SHA256, PlazaVersion: m.Version, Prepared: p, Request: r, SourceHash: scan.Hash, Parameters: ps, Files: files, Tools: inspection.Tools}
+	manifest.WorkerSettings = workerSettings
 	b, e := json.MarshalIndent(manifest, "", "  ")
 	if e != nil {
 		return s, e
@@ -273,11 +301,8 @@ func (m *Manager) Start(ctx context.Context, r StartRequest) (domain.TuningStudy
 		return s, e
 	}
 	s = domain.TuningStudy{ID: id, Status: "preparing", Trials: r.Trials, ManifestHash: params.Hash(b), BaselineRun: baseline, CreatedAt: time.Now().UTC()}
-	if e = m.save(&s); e != nil {
-		return s, e
-	}
-	success = true
-	e = m.launch(s, manifest)
+	s, e = m.launch(s, manifest)
+	success = e == nil
 	return s, e
 }
 func (m *Manager) Load(ctx context.Context, id string) (domain.TuningStudy, Manifest, error) {
@@ -300,15 +325,11 @@ func (m *Manager) Load(ctx context.Context, id string) (domain.TuningStudy, Mani
 	e = json.Unmarshal(b, &v)
 	return s, v, e
 }
-func (m *Manager) Resume(ctx context.Context, id string, additional int) (domain.TuningStudy, error) {
+func (m *Manager) Resume(ctx context.Context, id string, additional int, workersConfigPath string) (domain.TuningStudy, error) {
 	m.operationMu.Lock()
 	defer m.operationMu.Unlock()
-	m.mu.Lock()
-	_, active := m.active[id]
-	closed := m.closed
-	m.mu.Unlock()
-	if active || closed {
-		return domain.TuningStudy{}, fmt.Errorf("実行中または終了中です")
+	if !m.CanLaunch() {
+		return domain.TuningStudy{}, fmt.Errorf("別のStudyが実行中または終了中です")
 	}
 	s, v, e := m.Load(ctx, id)
 	if e != nil {
@@ -317,16 +338,28 @@ func (m *Manager) Resume(ctx context.Context, id string, additional int) (domain
 	if additional < 0 || s.Trials+additional > 10000 {
 		return s, fmt.Errorf("追加試行数が不正です")
 	}
+	v.Request.WorkersConfigPath = workersConfigPath
+	if v.Request.Distributed && len(v.Request.WorkerIDs) == 0 {
+		results, err := m.Store.GetCaseResults(ctx, s.BaselineRun)
+		if err != nil {
+			return s, err
+		}
+		v.Request.restoreLegacyWorkers(results)
+	}
+	current, e := v.Request.resolveWorkers(true)
+	if e != nil {
+		return s, e
+	}
+	if e = v.WorkerSettings.Verify(current); e != nil {
+		return s, e
+	}
 	if e = m.verify(ctx, s, v); e != nil {
 		return s, e
 	}
 	s.Trials += additional
 	s.Status = "preparing"
 	s.Error = ""
-	if e = m.save(&s); e != nil {
-		return s, e
-	}
-	return s, m.launch(s, v)
+	return m.launch(s, v)
 }
 func (m *Manager) verify(ctx context.Context, s domain.TuningStudy, v Manifest) error {
 	if v.Version == 1 {
@@ -349,7 +382,7 @@ func (m *Manager) verify(ctx context.Context, s domain.TuningStudy, v Manifest) 
 	if !sameJSON(files, v.Files) {
 		return fmt.Errorf("固定した入力・tools・ソースが変更されています")
 	}
-	inspection, e := inspectBuild(ctx, v.Prepared.SettingFile, v.Prepared.ProjectDir, v.Request.Solver, v.Prepared.SourceTarget)
+	inspection, e := inspectBuild(ctx, v.Prepared.SettingFile, v.Prepared.ProjectDir, v.Request.Solver, v.Prepared.SourceTarget, v.Request.usesLocalWorker())
 	if e != nil {
 		return e
 	}
@@ -366,6 +399,10 @@ func verifyCaseExecCompatibility(v Manifest) error {
 func verifyBuildCompatibility(v Manifest, current BuildInspection) error {
 	if current.SourceTarget != v.Prepared.SourceTarget {
 		return fmt.Errorf("source_targetが変更されています。保存時の設定を復元してください")
+	}
+	// 旧版のリモート専用Studyが記録した親機のツールは、実行には使用していない。
+	if !v.Request.usesLocalWorker() {
+		return nil
 	}
 	savedTools := v.Tools
 	if v.Version == 2 {
@@ -395,28 +432,33 @@ func verifyBuildCompatibility(v Manifest, current BuildInspection) error {
 	}
 	return nil
 }
-func (m *Manager) launch(s domain.TuningStudy, v Manifest) error {
+func (m *Manager) CanLaunch() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.closed && len(m.active) == 0
+}
+
+func (m *Manager) launch(s domain.TuningStudy, v Manifest) (domain.TuningStudy, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || len(m.active) > 0 {
+		return s, fmt.Errorf("別のStudyが実行中または終了中です")
+	}
+	// 起動可否の確定と試行数の保存の間に別の起動や終了処理を挟まない。
+	if err := m.save(&s); err != nil {
+		return s, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &activity{cancel: cancel, done: make(chan struct{}), started: time.Now(), priorElapsed: s.Elapsed}
-	m.mu.Lock()
-	if m.closed || len(m.active) > 0 {
-		m.mu.Unlock()
-		cancel()
-		s.Status = "paused"
-		s.Error = "別のStudyが実行中です"
-		m.save(&s)
-		return fmt.Errorf("同時に実行できるStudyは1つです")
-	}
 	m.active[s.ID] = a
 	m.wg.Add(1)
-	m.mu.Unlock()
-	go func() {
+	go func(s domain.TuningStudy) {
 		defer m.wg.Done()
 		defer cancel()
 		defer func() { m.mu.Lock(); delete(m.active, s.ID); m.mu.Unlock(); close(a.done) }()
 		m.run(ctx, a, &s, v)
-	}()
-	return nil
+	}(s)
+	return s, nil
 }
 func (m *Manager) Pause(id string, immediate bool) error {
 	m.mu.Lock()
@@ -491,26 +533,37 @@ func (m *Manager) run(ctx context.Context, a *activity, s *domain.TuningStudy, v
 		return
 	}
 	// 新しい候補の取得前に保存済み結果とOptunaを照合します。
-	trials, e := m.Store.Trials(ctx, s.ID, 0, 10000)
+	savedTrials, e := m.Store.Trials(ctx, s.ID, 0, 10000)
 	if e != nil {
 		fail(e)
 		return
 	}
-	for i := range trials {
-		t := &trials[i]
+	trials := make([]domain.TuningTrial, 0, len(savedTrials))
+	for i := range savedTrials {
+		t := &savedTrials[i]
 		if t.RequestID == s.PendingRequest {
 			s.PendingRequest = ""
 		}
+		m.cleanupSavedTuningRunCaches(s.ID, "", []domain.TuningTrial{*t})
 		if t.Status == "RUNNING" {
 			m.recoverTrial(ctx, t, len(v.Prepared.Inputs))
+			if v.Request.Distributed && t.Status != "COMPLETE" {
+				// 同じrequest_idで再度askすると、Optunaは未確定の候補を返す。
+				if e = m.Store.FailActiveRun(ctx, t.RunID); e != nil {
+					fail(e)
+					return
+				}
+				s.PendingRequest = t.RequestID
+				continue
+			}
 		}
-		m.cleanupSavedTuningRunCaches(s.ID, "", []domain.TuningTrial{*t})
 		if !t.Delivered {
 			if e = m.deliver(ctx, w, t); e != nil {
 				fail(e)
 				return
 			}
 		}
+		trials = append(trials, *t)
 	}
 	m.cleanupSavedTuningRunCaches(s.ID, s.BaselineRun, nil)
 	if s.BaselineValue == nil {
@@ -572,10 +625,7 @@ func (m *Manager) run(ctx context.Context, a *activity, s *domain.TuningStudy, v
 		fail(e)
 		return
 	}
-	consecutive := 0
-	for i := len(trials) - 1; i >= 0 && trials[i].Status != "COMPLETE"; i-- {
-		consecutive++
-	}
+	consecutive := consecutiveCandidateFailures(trials, v.Request.Distributed)
 	for len(trials) < s.Trials {
 		if ctx.Err() != nil || a.pause.Load() {
 			s.Status = "paused"
@@ -633,7 +683,14 @@ func (m *Manager) run(ctx context.Context, a *activity, s *domain.TuningStudy, v
 			fail(e)
 			return
 		}
-		value, evalErr := m.evaluate(ctx, *s, v, t.RunID, t.Params)
+		trialNum := t.Number
+		value, evalErr := m.evaluateWithProgress(ctx, *s, v, t.RunID, t.Params, &trialNum)
+		var candidateErr *CandidateError
+		if evalErr != nil && v.Request.Distributed && ctx.Err() == nil && !errors.As(evalErr, &candidateErr) {
+			// 環境障害をOptunaへ通知せず、保存済みのRUNNING候補を再開時に引き継ぐ。
+			fail(fmt.Errorf("候補 #%d の実行環境を確認して再開してください: %w", t.Number, evalErr))
+			return
+		}
 		t.Status = "COMPLETE"
 		if evalErr == nil {
 			t.Value = &value
@@ -668,12 +725,9 @@ func (m *Manager) run(ctx context.Context, a *activity, s *domain.TuningStudy, v
 			fail(e)
 			return
 		}
-		if evalErr != nil {
-			var candidateErr *CandidateError
-			if !errors.As(evalErr, &candidateErr) {
-				fail(evalErr)
-				return
-			}
+		if evalErr != nil && !errors.As(evalErr, &candidateErr) {
+			fail(evalErr)
+			return
 		}
 	}
 	s.Status = "completed"
@@ -690,11 +744,71 @@ func baselineRetryClassification(status domain.RunStatus) (retry, active bool) {
 	}
 }
 
+func consecutiveCandidateFailures(trials []domain.TuningTrial, distributed bool) int {
+	count := 0
+	for i := len(trials) - 1; i >= 0; i-- {
+		t := trials[i]
+		if t.Status == "COMPLETE" {
+			break
+		}
+		// 旧版の分散Runは障害の種類を保存していない。既知の通信・割り当て失敗を区別する。
+		if distributed && (strings.HasPrefix(t.Reason, "準備に成功した計算資源がありません:") || strings.HasPrefix(t.Reason, "全ケースを完了できませんでした (")) {
+			continue
+		}
+		count++
+	}
+	return count
+}
+
 type CandidateError struct{ Err error }
 
 func (e *CandidateError) Error() string { return e.Err.Error() }
 func (e *CandidateError) Unwrap() error { return e.Err }
 func (m *Manager) evaluate(ctx context.Context, s domain.TuningStudy, v Manifest, runID string, values map[string]float64) (float64, error) {
+	return m.evaluateWithProgress(ctx, s, v, runID, values, nil)
+}
+
+func (m *Manager) setTrialProgress(studyID string, progress *TrialProgress) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if a := m.active[studyID]; a != nil {
+		a.trialProgress = cloneTrialProgress(progress)
+	}
+}
+
+func (m *Manager) clearTrialProgress(studyID, runID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if a := m.active[studyID]; a != nil && a.trialProgress != nil && a.trialProgress.RunID == runID {
+		a.trialProgress = nil
+	}
+}
+
+func cloneTrialProgress(src *TrialProgress) *TrialProgress {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.TrialNumber != nil {
+		n := *src.TrialNumber
+		cp.TrialNumber = &n
+	}
+	if len(src.Workers) > 0 {
+		cp.Workers = append([]distributed.WorkerProgressSummary(nil), src.Workers...)
+	}
+	return &cp
+}
+
+func (m *Manager) evaluateWithProgress(ctx context.Context, s domain.TuningStudy, v Manifest, runID string, values map[string]float64, trialNumber *int) (float64, error) {
+	totalCases := len(v.Prepared.Inputs)
+	m.setTrialProgress(s.ID, &TrialProgress{
+		IsBaseline:  trialNumber == nil,
+		TrialNumber: trialNumber,
+		RunID:       runID,
+		Phase:       "preparing",
+		TotalCases:  totalCases,
+	})
+	defer m.clearTrialProgress(s.ID, runID)
 	defer func() {
 		if e := m.cleanupTuningRunCache(s.ID, runID); e != nil {
 			fmt.Fprintln(os.Stderr, "tuning cache cleanup:", e)
@@ -720,9 +834,53 @@ func (m *Manager) evaluate(ctx context.Context, s domain.TuningStudy, v Manifest
 	if e != nil {
 		return 0, e
 	}
-	summary, e := usecase.ExecuteRunWithStore(ctx, usecase.RunRequest{RunID: runID, ConfigPath: m.ConfigPath, Solver: relative, Prepared: &v.Prepared, Threads: v.Request.Threads, TimeoutMilliseconds: v.Request.TimeoutMS, TuningStudy: s.ID, Comment: "Tuning " + s.ID}, m.Store)
+	summary, e := usecase.ExecuteRunWithStore(ctx, usecase.RunRequest{
+		CheckTools:          studyToolchainCheck(dir, v, runID == s.BaselineRun),
+		RunID:               runID,
+		ConfigPath:          m.ConfigPath,
+		WorkersConfigPath:   v.Request.WorkersConfigPath,
+		Solver:              relative,
+		Prepared:            &v.Prepared,
+		Threads:             v.Request.Threads,
+		TimeoutMilliseconds: v.Request.TimeoutMS,
+		TuningStudy:         s.ID,
+		Comment:             "Tuning " + s.ID,
+		Distributed:         v.Request.Distributed,
+		IncludeLocal:        v.Request.IncludeLocal,
+		WorkerIDs:           v.Request.WorkerIDs,
+		WorkerIDsFixed:      true,
+		WorkerSettings:      v.WorkerSettings,
+		ScheduleMode:        v.Request.ScheduleMode,
+		TimeScaling:         v.Request.TimeScaling,
+		OnProgress: func(p distributed.RunProgress) {
+			phase := "preparing"
+			if p.CompletedCases > 0 {
+				phase = "running"
+			} else {
+				for _, w := range p.Workers {
+					if w.Status == "running" || w.Status == "done" {
+						phase = "running"
+						break
+					}
+				}
+			}
+			total := p.TotalCases
+			if total <= 0 {
+				total = totalCases
+			}
+			m.setTrialProgress(s.ID, &TrialProgress{
+				IsBaseline:     trialNumber == nil,
+				TrialNumber:    trialNumber,
+				RunID:          runID,
+				Phase:          phase,
+				CompletedCases: p.CompletedCases,
+				TotalCases:     total,
+				Workers:        p.Workers,
+			})
+		},
+	}, m.Store)
 	if e != nil {
-		if summary.RunID != "" && summary.ExitCode >= 0 && (summary.Status == domain.RunFailed || summary.Status == domain.RunCancelled) {
+		if summary.RunID != "" && summary.ExitCode >= 0 && !errors.Is(e, distributed.ErrWorkerUnavailable) && (summary.Status == domain.RunFailed || summary.Status == domain.RunCancelled) {
 			return 0, &CandidateError{e}
 		}
 		return 0, e
