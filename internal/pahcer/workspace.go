@@ -23,6 +23,10 @@ type WorkspaceOptions struct {
 	CaseRunner              string
 	ProjectDir              string
 	SourceTarget            string
+	StartSeed               int
+	EndSeed                 int
+	OutDir                  string
+	Env                     []string
 }
 
 func PrepareWorkspace(runDir, sourceSnapshot, toolsDir, settingFile string, inputCases []domain.InputCase, options WorkspaceOptions) (Workspace, error) {
@@ -71,8 +75,17 @@ func PrepareWorkspace(runDir, sourceSnapshot, toolsDir, settingFile string, inpu
 		}
 	}
 
+	startSeed := options.StartSeed
+	endSeed := options.EndSeed
+	if endSeed <= 0 {
+		endSeed = len(inputCases)
+	}
+	outDir := options.OutDir
+	if outDir == "" {
+		outDir = "pahcer"
+	}
 	settingDestination := filepath.Join(workspaceDir, filepath.Base(settingFile))
-	if err := rewriteSettingFile(settingFile, settingDestination, len(inputCases), options); err != nil {
+	if err := RewriteSettingFile(settingFile, settingDestination, startSeed, endSeed, outDir, options); err != nil {
 		return Workspace{}, err
 	}
 	return Workspace{Dir: workspaceDir, SettingFile: filepath.Base(settingDestination)}, nil
@@ -108,12 +121,18 @@ func copyTree(source, destination string) error {
 	})
 }
 
-func rewriteSettingFile(source, destination string, inputCaseCount int, options WorkspaceOptions) error {
+func RewriteSettingFile(source, destination string, startSeed, endSeed int, outDir string, options WorkspaceOptions) error {
 	if options.CaseTimeoutMilliseconds < 1 {
 		return errors.New("case timeout must be at least 1 millisecond")
 	}
 	if options.CaseRunner == "" {
 		return errors.New("case runner is required")
+	}
+	if startSeed < 0 || endSeed <= startSeed {
+		return fmt.Errorf("invalid seed range [%d, %d)", startSeed, endSeed)
+	}
+	if outDir == "" {
+		outDir = "pahcer"
 	}
 	var raw map[string]interface{}
 	if _, err := toml.DecodeFile(source, &raw); err != nil {
@@ -124,10 +143,10 @@ func rewriteSettingFile(source, destination string, inputCaseCount int, options 
 	if !ok {
 		return fmt.Errorf("pahcer settings do not contain [test]")
 	}
-	test["start_seed"] = 0
-	test["end_seed"] = inputCaseCount
+	test["start_seed"] = startSeed
+	test["end_seed"] = endSeed
 	test["threads"] = options.Threads
-	test["out_dir"] = "pahcer"
+	test["out_dir"] = outDir
 
 	steps, ok := asSlice(test["test_steps"])
 	if !ok {
@@ -153,7 +172,12 @@ func rewriteSettingFile(source, destination string, inputCaseCount int, options 
 				return err
 			}
 			step["program"] = options.CaseRunner
-			step["args"] = append([]string{"case-exec", "--timeout-ms", strconv.Itoa(options.CaseTimeoutMilliseconds), "--", program}, arguments...)
+			wrappedArgs := []string{"case-exec", "--timeout-ms", strconv.Itoa(options.CaseTimeoutMilliseconds)}
+			for _, env := range options.Env {
+				wrappedArgs = append(wrappedArgs, "--env", env)
+			}
+			wrappedArgs = append(wrappedArgs, "--", program)
+			step["args"] = append(wrappedArgs, arguments...)
 			stdinCount++
 		}
 	}

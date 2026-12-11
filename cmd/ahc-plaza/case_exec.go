@@ -10,13 +10,27 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 )
 
+type envFlags []string
+
+func (e *envFlags) String() string { return strings.Join(*e, ",") }
+func (e *envFlags) Set(value string) error {
+	if !strings.Contains(value, "=") {
+		return fmt.Errorf("invalid --env value %q: expected KEY=VALUE", value)
+	}
+	*e = append(*e, value)
+	return nil
+}
+
 func executeCase(args []string) error {
 	flags := flag.NewFlagSet("case-exec", flag.ContinueOnError)
 	timeoutMilliseconds := flags.Int("timeout-ms", 0, "per-case timeout in milliseconds")
+	var envs envFlags
+	flags.Var(&envs, "env", "environment variable KEY=VALUE (repeatable)")
 	if err := flags.Parse(args); err != nil {
 		return &commandError{Code: 2, Err: err}
 	}
@@ -45,10 +59,14 @@ func executeCase(args []string) error {
 			}
 		}
 	}()
-	return runCaseCommand(ctx, command, time.Duration(*timeoutMilliseconds)*time.Millisecond, os.Stdin, os.Stdout, os.Stderr)
+	return runCaseCommandWithEnv(ctx, command, time.Duration(*timeoutMilliseconds)*time.Millisecond, envs, os.Stdin, os.Stdout, os.Stderr)
 }
 
 func runCaseCommand(ctx context.Context, arguments []string, timeout time.Duration, stdin io.Reader, stdout, stderr io.Writer) error {
+	return runCaseCommandWithEnv(ctx, arguments, timeout, nil, stdin, stdout, stderr)
+}
+
+func runCaseCommandWithEnv(ctx context.Context, arguments []string, timeout time.Duration, envs []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(arguments) == 0 {
 		return &commandError{Code: 2, Err: errors.New("case command is required")}
 	}
@@ -58,6 +76,9 @@ func runCaseCommand(ctx context.Context, arguments []string, timeout time.Durati
 	runContext, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	command := exec.CommandContext(runContext, arguments[0], arguments[1:]...)
+	if len(envs) > 0 {
+		command.Env = append(os.Environ(), envs...)
+	}
 	command.Stdin = stdin
 	command.Stdout = stdout
 	command.Stderr = stderr

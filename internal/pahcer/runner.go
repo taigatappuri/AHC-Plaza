@@ -21,6 +21,8 @@ type Request struct {
 	StdoutPath  string
 	StderrPath  string
 	Timeout     time.Duration
+	NoCompile   bool
+	Env         []string
 }
 
 func NewRunner(binary string) Runner {
@@ -40,10 +42,15 @@ func (r Runner) Run(ctx context.Context, request Request) (process.Result, error
 	if request.StderrPath == "" {
 		request.StderrPath = filepath.Join(request.WorkingDir, "stderr.log")
 	}
-	command := []string{r.Binary, "run", "--json", "--setting-file", request.SettingFile}
+	command := []string{r.Binary, "run", "--json"}
+	if request.NoCompile {
+		command = append(command, "--no-compile")
+	}
+	command = append(command, "--setting-file", request.SettingFile)
 	result, err := r.RunProcess(ctx, process.Request{
 		Command:    command,
 		Dir:        request.WorkingDir,
+		Env:        request.Env,
 		StdoutPath: request.StdoutPath,
 		StderrPath: request.StderrPath,
 		Timeout:    request.Timeout,

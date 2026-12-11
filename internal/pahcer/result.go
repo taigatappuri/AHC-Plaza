@@ -29,7 +29,11 @@ func (r ResultCase) TimedOut() bool {
 }
 
 func LoadLatestResult(workspaceDir string) (ResultFile, error) {
-	paths, err := filepath.Glob(filepath.Join(workspaceDir, "pahcer", "json", "result_*.json"))
+	return LoadLatestResultFromDir(filepath.Join(workspaceDir, "pahcer"))
+}
+
+func LoadLatestResultFromDir(outDir string) (ResultFile, error) {
+	paths, err := filepath.Glob(filepath.Join(outDir, "json", "result_*.json"))
 	if err != nil {
 		return ResultFile{}, fmt.Errorf("could not find pahcer result: %w", err)
 	}
