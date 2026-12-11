@@ -1,0 +1,66 @@
+# 分散実行ガイド（Distributed Processing）
+
+AHC Plaza は Tailscale・LAN・WireGuard・VPS など、HTTP で到達可能な任意の計算資源（`local` + `http` ワーカー）へテストケースを分散実行できます。通常の Run および Optuna チューニングの各 Trial で利用できます。
+
+## 1. クイックスタート（GUI 自動セットアップ）
+
+1. `ahc-plaza gui` を起動し、ヘッダーの **「計算資源」** タブを開きます。
+2. **SSH 接続先**（例：`user@100.80.12.34` または `~/.ssh/config` のホスト名。Tailscale 利用環境ではオンライン端末候補が表示されます）を入力して **「セットアップ」** をクリックします。
+3. SSH パスワードや `sudo` パスワードが要求された場合は、画面に表示される入力欄から入力して続行します（パスワードはメモリ上でのみ使用し、保存されません）。
+4. リモート環境の診断 → Docker コンテナ（またはネイティブ）の構築・起動 → HTTP 疎通テスト → 並列実効ベンチマーク計測 → `~/.config/ahc-plaza/workers.toml` への自動登録まで完了します。
+5. **「実行」** タブの実行先から **「分散実行（ローカル＋リモート）」** または **「分散実行（リモートのみ）」** を選んで実行します。
+
+## 2. CLI コマンド
+
+### 自動セットアップ・管理（親機側）
+```sh
+# SSH で自動セットアップ（必要時は端末からパスワード入力）
+ahc-plaza workers setup user@100.80.12.34 --mode auto
+
+# 登録済みワーカーの確認・テスト・並列ベンチマーク
+ahc-plaza workers list
+ahc-plaza workers test
+ahc-plaza workers benchmark
+
+# 分散実行
+ahc-plaza run --solver solver/main.cpp --input-dir ahc-plaza/inputs/in --distributed
+ahc-plaza run --solver solver/main.cpp --input-dir ahc-plaza/inputs/in --distributed --no-local --time-scaling
+
+# リモートワーカーの停止・削除（アンインストール）
+ahc-plaza workers uninstall <worker-id> --remove-data
+```
+
+### ワーカーを手動起動する場合（リモート側）
+```sh
+# ホスト直接起動（初回に認証トークンを自動生成・永続化し、接続文字列を出力）
+ahc-plaza worker serve --listen 0.0.0.0:9090
+
+# Docker Compose を使う場合（docker/worker/ に ahc-plaza バイナリを配置して起動）
+cd docker/worker && docker compose up -d
+```
+
+出力された `ahc-worker://...` 接続文字列を GUI の「起動済みワーカーを手動登録」または `ahc-plaza workers add "ahc-worker://..."` に貼り付けるだけで登録できます。
+
+## 3. 異種スペック混在時の対策
+
+### 決定的割り当て（デフォルト）
+各ノードで設定スレッド数同時負荷時の並列実効ベンチマークを計測し、スループット重み（`threads × speed_factor`）に応じて `seed 0..N-1` を決定的に固定配分します。
+同じノード構成であれば Run A / Run B や Optuna の全 Trial で**同じケースが常に同じ計算資源に割り当てられる**ため、ペア比較のマシン性能差ノイズを抑えられます。比較画面では異なる計算資源で実行されたケースがある場合に警告を表示します。
+
+### 速度比による時間スケーリング（オプション）
+「時間スケーリング」を有効にすると、基準マシン（ローカル = `1.00`）に対する相対速度係数 `speed_factor` に応じて、各ケースのタイムアウトと環境変数を自動補正します（安全のため倍率は `0.25x`〜`4.00x` の範囲に制限）。
+
+ソルバー実行時に渡される環境変数：
+- `AHC_PLAZA_TIME_SCALE`：制限時間の推奨倍率（例：`speed_factor = 0.5` のマシンでは `2.000000`）
+- `AHC_PLAZA_TIME_LIMIT_MS`：補正後の制限時間（ミリ秒）
+- `AHC_PLAZA_BASE_TIME_LIMIT_MS`：元の制限時間（ミリ秒）
+- `AHC_PLAZA_SPEED_FACTOR`：この計算資源の速度係数
+- `AHC_PLAZA_WORKER_NAME`：実行ワーカー名
+
+C++ ソルバー側の対応例：
+```cpp
+double time_limit_sec = 1.9;
+if (const char* s = std::getenv("AHC_PLAZA_TIME_SCALE")) {
+    time_limit_sec *= std::atof(s);
+}
+```
