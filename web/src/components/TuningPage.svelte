@@ -4,7 +4,7 @@
   import { mergeTrialHistory, trialHistoryLimit, trialHistoryOffset } from '../lib/tuning-history.js'
   import type { TuneParameter, TuneScan, TuneStudy, TuneTrial, TuneEnvironment, TuneDetail } from '../lib/tuning'
   import AppleSelect from './AppleSelect.svelte'
-  import type { WorkersState } from '../lib/types'
+  import type { WorkerNode, WorkersState } from '../lib/types'
   export let solvers: string[] = []
   export let workersState: WorkersState | null = null
   let inputDirectories: string[] = [], inputsLoading = false
@@ -13,14 +13,17 @@
   export let onCompare: (a: string, b: string) => Promise<void> = async () => {}
 
   let solver = '', inputDir = '', trials = 100, threads = 0, timeoutMS = 0, seed = 42
-  let distributed = false, includeLocal = true, timeScaling = false
+  let includeLocal = true, timeScaling = false
+  let selectedWorkerIDs: string[] = []
   let defaultsLoaded = false
   $: if (workersState && !defaultsLoaded) {
-    includeLocal = workersState.settings.include_local
     timeScaling = workersState.settings.time_scaling
     defaultsLoaded = true
   }
-  $: noWorkers = distributed && (!workersState || (!includeLocal && !workersState.workers.some(w => w.enabled)))
+  $: enabledWorkers = workersState?.workers.filter(worker => worker.enabled) ?? []
+  $: workerIDs = enabledWorkers.filter(worker => selectedWorkerIDs.includes(worker.id)).map(worker => worker.id)
+  $: distributed = workerIDs.length > 0
+  $: noExecutionTarget = !includeLocal && !distributed
   let scan: TuneScan | null = null, parameters: TuneParameter[] = [], environment: TuneEnvironment | null = null
   let studies: TuneStudy[] = [], detail: TuneDetail | null = null, rows: TuneTrial[] = [], history: TuneTrial[] = []
   let message = '', busy = false, page = 0, additional = 0
@@ -71,7 +74,27 @@
   async function detect() { await action(async () => { const response = await post<{ scan: TuneScan; profile: TuneParameter[] | null; previous_profile: { parameters: TuneParameter[] } | null }>('scan', { solver }); scan = response.scan; previousParameters=response.previous_profile?.parameters ?? []; parameters = structuredClone(response.profile ?? scan.parameters); message = response.profile ? 'このソースと一致する保存プロファイルを適用しました。' : 'コメントから検出しました。探索範囲を確認してください。' }) }
   async function setup() { await action(async () => { environment = await post<TuneEnvironment>('environment/setup'); message = '専用環境の準備ができました。' }) }
   async function saveProfile() { await action(async () => { parameters = await requestJSON<TuneParameter[]>('/api/tuning/profiles', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ solver, hash: scan?.hash, parameters }) }); message = 'このソース用の探索設定を保存しました。' }) }
-  async function start() { await action(async () => { const s = await post<TuneStudy>('studies', { solver, input_dir: inputDir, source_hash: scan?.hash, parameters, trials, threads, timeout_ms: timeoutMS, seed, distributed, include_local: includeLocal, time_scaling: timeScaling }); await loadStudies(); await selectStudy(s.id) }) }
+  function studyTargets(request: TuneDetail['manifest']['request'], workers: WorkerNode[]) {
+    if (!request.distributed) return 'ローカル'
+    if (!request.worker_ids?.length) return '分散実行（登録設定）'
+    const targets = request.worker_ids.map(id => workers.find(worker => worker.id === id)?.name || id)
+    if (request.include_local === true) targets.unshift('ローカル')
+    return targets.join('、')
+  }
+
+  async function start() {
+    if (noExecutionTarget) return
+    await action(async () => {
+      const study = await post<TuneStudy>('studies', {
+        solver, input_dir: inputDir, source_hash: scan?.hash, parameters, trials,
+        threads: includeLocal ? threads : 0, timeout_ms: timeoutMS, seed,
+        distributed,
+        ...(distributed && { worker_ids: workerIDs, include_local: includeLocal, time_scaling: timeScaling })
+      })
+      await loadStudies()
+      await selectStudy(study.id)
+    })
+  }
   async function refresh(id: string) {
     if (refreshRequest || id !== selectedStudyID || destroyed) return
     const request = new AbortController()
@@ -177,9 +200,27 @@
       <details><summary>検出したソース</summary><pre>{#each scan.source.split('\n') as line, i}<span id={`tune-source-${i + 1}`} class:annotated={parameters.some(p => p.line === i + 1)}>{i + 1}  {line}{'\n'}</span>{/each}</pre></details>
     {/if}
     <div class="fields"><label>試行回数<input type="number" min="1" max="10000" bind:value={trials} /></label><p>目的：{objective === 'min' ? '最小化' : '最大化'}</p></div>
-    <details><summary>詳細設定</summary><div class="fields"><label>ケース並列数（0＝自動）<input type="number" min="0" max="256" bind:value={threads} /></label><label>タイムアウト(ミリ秒)（0＝設定値）<input type="number" min="0" bind:value={timeoutMS} /></label><label>Optuna seed<input type="number" min="0" bind:value={seed} /></label></div><div class="fields"><label class="inline-check"><input type="checkbox" bind:checked={distributed} /> 登録済みの計算資源で分散実行する</label>{#if distributed}<label class="inline-check"><input type="checkbox" bind:checked={includeLocal} /> ローカルも参加させる</label><label class="inline-check"><input type="checkbox" bind:checked={timeScaling} /> 時間スケーリング（速度比補正）</label>{/if}</div></details>
-    {#if noWorkers}<p>分散実行に参加する計算資源を有効にしてください。</p>{/if}
-    <button class="primary" disabled={busy || active || incomplete || !environment?.available || !inputDir || !trials || caseCount === 0 || noWorkers} onclick={start}>{busy ? '準備中…' : 'チューニングを開始'}</button>
+    <fieldset class="execution-targets" disabled={busy}>
+      <legend>ケースの実行先</legend>
+      <div class="targets">
+        <label class="inline-check"><input type="checkbox" bind:checked={includeLocal} /> ローカル</label>
+        {#each enabledWorkers as worker (worker.id)}
+          <label class="inline-check" title={worker.url}><input type="checkbox" bind:group={selectedWorkerIDs} value={worker.id} /> {worker.name || worker.id}</label>
+        {/each}
+      </div>
+      {#if workersState && !enabledWorkers.length}<small>リモートは「計算資源」で追加・有効化できます。</small>{/if}
+      {#if noExecutionTarget}<small role="status">実行先を1つ以上選んでください。</small>{/if}
+    </fieldset>
+    <details>
+      <summary>詳細設定</summary>
+      <div class="fields">
+        {#if includeLocal}<label>ローカルのケース並列数（0＝自動）<input type="number" min="0" max="256" bind:value={threads} /></label>{/if}
+        <label>タイムアウト(ミリ秒)（0＝設定値）<input type="number" min="0" bind:value={timeoutMS} /></label>
+        <label>Optuna seed<input type="number" min="0" bind:value={seed} /></label>
+        {#if distributed}<label class="inline-check"><input type="checkbox" bind:checked={timeScaling} /> 速度比で時間補正</label>{/if}
+      </div>
+    </details>
+    <button class="primary" disabled={busy || active || incomplete || !environment?.available || !inputDir || !trials || caseCount === 0 || noExecutionTarget} onclick={start}>{busy ? '準備中…' : 'チューニングを開始'}</button>
   </section>
 
   <section><div class="heading"><h2>保存したチューニング</h2><button onclick={() => action(loadStudies)}>一覧を更新</button></div>
@@ -191,7 +232,8 @@
       {#if detail.study.error}<p class="notice">{detail.study.error}</p>{#if detail.worker_log}<details><summary>Optunaのログ</summary><pre>{detail.worker_log}</pre></details>{/if}{/if}
       <div class="study-summary"><span>成功 {detail.study.completed}</span><span>失敗 {detail.study.failed}</span><span>経過 {Math.round(detail.study.elapsed)}秒</span><span>使用容量 {mb(detail.usage_bytes)}</span></div>
       <p>推定残り時間：{detail.study.completed + detail.study.failed > 0 ? `${Math.ceil(detail.study.elapsed / (detail.study.completed + detail.study.failed + 1) * Math.max(0, detail.study.trials - detail.study.completed - detail.study.failed))}秒（ビルドを含む概算）` : "デフォルト値の評価後に算出"}</p>
-      <p>固定条件：{detail.manifest.request.solver} / {detail.manifest.request.input_dir} / {detail.manifest.prepared.inputs.length}ケース / 並列 {detail.manifest.request.threads} / {detail.manifest.request.timeout_ms} ms</p>
+      <p>実行先：{studyTargets(detail.manifest.request, workersState?.workers ?? [])}</p>
+      <p>固定条件：{detail.manifest.request.solver} / {detail.manifest.request.input_dir} / {detail.manifest.prepared.inputs.length}ケース{#if !detail.manifest.request.distributed || detail.manifest.request.include_local} / ローカル並列 {detail.manifest.request.threads}{/if} / {detail.manifest.request.timeout_ms} ms</p>
       <div class="metrics"><div>デフォルト値<strong>{number(detail.study.baseline_value)}</strong></div><div>{detail.study.best_run === detail.study.baseline_run ? '最良値' : '最良値'}<strong>{number(detail.study.best_value)}</strong></div><div>デフォルト値との差<strong>{baseline !== null && detail.study.best_value !== null ? number(detail.study.best_value - baseline) : '—'}</strong></div></div>
       <div class="actions">{#if active}<button disabled={busy} onclick={() => stop(false)}>候補の終了後に一時停止</button><button disabled={busy} onclick={() => stop(true)}>今すぐ停止</button>{:else}<label>追加試行数<input type="number" min="0" max="10000" bind:value={additional} /></label><button disabled={busy} onclick={resume}>保存したソースで再開</button>{/if}</div>
       {#if chartPoints.length}<figure><svg viewBox="0 0 780 190" role="img" aria-label="候補の目的値と最良値の推移"><line x1="35" y1="155" x2="745" y2="155" stroke="currentColor" opacity=".25" /><text x="35" y="16">{number(hi)}</text><text x="35" y="180">{number(lo)}</text><polyline points={bestLine} fill="none" stroke="var(--selection, #586f55)" stroke-width="2" />{#each chartPoints as p}<circle cx={p.x} cy={p.y} r="3" fill="currentColor"><title>Trial {p.trial.number}: {p.trial.value}</title></circle>{/each}</svg><figcaption>点：各候補の生スコア平均 ／ 線：それまでの最良値。失敗は数値に含めません。</figcaption></figure>{/if}
@@ -215,6 +257,10 @@
   input:not([type=checkbox]) { padding: 8px 11px; border: 1px solid var(--rule-strong); border-radius: var(--radius-control); background: var(--paper); color: var(--graphite); min-width: 0; width: 100%; box-sizing: border-box; }
   .fields, .actions, .heading { display: flex; flex-wrap: wrap; gap: 14px; align-items: end; margin: 16px 0; }
   .fields label, .fields .select-field { flex: 1 1 200px; } .heading { justify-content: space-between; align-items: center; }
+  .execution-targets { min-width: 0; margin: 16px 0; padding: 0; border: 0; }
+  .execution-targets legend { margin-bottom: 7px; padding: 0; font-size: 12px; }
+  .targets { display: flex; flex-wrap: wrap; gap: 8px 20px; }
+  .execution-targets small { display: block; margin-top: 6px; color: var(--pencil); }
   .inline-check { display: flex !important; align-items: center; gap: 10px; flex: 0 1 auto !important; cursor: pointer; }
   button { padding: 8px 13px; border: 1px solid var(--rule-strong); border-radius: var(--radius-control); background: var(--paper-shade); color: var(--graphite); font-size: 12px; }
   button:hover:not(:disabled) { background: #fff; border-color: color-mix(in srgb, var(--selection) 48%, var(--rule-strong)); transform: translateY(-1px); }

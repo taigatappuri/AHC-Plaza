@@ -12,6 +12,12 @@ AHC Plaza は Tailscale・LAN・WireGuard・VPS など、HTTP で到達可能な
 
 親機とワーカーは Linux の amd64 と arm64 を組み合わせて使えます。リリース版と `make install-local` でインストールした親機は、CPU が異なる接続先に同じバージョンのワーカーを自動で転送します。競技用ディレクトリからそのままセットアップできます。
 
+### Optuna のチューニングで使う
+
+「チューニング」→「新しいチューニング」の **「ケースの実行先」** で、使うワーカーにチェックを入れます。リモートだけで評価したいときは「ローカル」を外します。選択肢には「計算資源」で有効にしたワーカーが表示されます。
+
+親機で Optuna がパラメータ候補を決め、選んだ実行先がデフォルト値と各候補のテストケースを分担します。リモート専用ならソルバーのコンパイラと pahcer はワーカー側で使用します。新しい Study は参加ワーカーの ID・ローカルの参加有無・割り当て方式・時間補正を保存し、再開時にもその設定を使います。
+
 ## 2. CLI コマンド
 
 ### 自動セットアップ・管理（親機側）
@@ -27,6 +33,13 @@ ahc-plaza workers benchmark
 # 分散実行
 ahc-plaza run --solver solver/main.cpp --input-dir ahc-plaza/inputs/in --distributed
 ahc-plaza run --solver solver/main.cpp --input-dir ahc-plaza/inputs/in --distributed --no-local --time-scaling
+
+# Optuna の各候補を有効なリモートワーカーだけで評価
+# ワーカーを絞るには workers list で確認した ID を --workers ID1,ID2 で指定
+ahc-plaza tune start --solver solver/main.cpp --input-dir ahc-plaza/inputs/in --trials 20 --distributed --no-local
+
+# STUDY_ID を開始時に表示された ID に置き換え、同じ実行先で10試行を追加
+ahc-plaza tune resume --study STUDY_ID --additional-trials 10
 
 # リモートワーカーの停止・削除（アンインストール）
 ahc-plaza workers uninstall <worker-id> --remove-data

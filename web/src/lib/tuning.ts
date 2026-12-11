@@ -10,4 +10,8 @@ export type TuneStudy = {
 }
 export type TuneTrial = { number: number; run_id: string; status: string; params: Record<string, number>; value: number | null; reason: string }
 export type TuneEnvironment = { available: boolean; ready: boolean; path: string; python: string; optuna: string; compressed_bytes: number; unpacked_bytes: number }
-export type TuneDetail = { worker_log: string; study: TuneStudy; active: boolean; usage_bytes: number; manifest: { request: { solver: string; input_dir: string; threads: number; timeout_ms: number }; parameters: TuneParameter[]; prepared: { config: { File: { project: { objective: string } } }; inputs: unknown[] } } }
+type TuneStudyRequest = {
+  solver: string; input_dir: string; threads: number; timeout_ms: number
+  distributed?: boolean; include_local?: boolean; worker_ids?: string[]
+}
+export type TuneDetail = { worker_log: string; study: TuneStudy; active: boolean; usage_bytes: number; manifest: { request: TuneStudyRequest; parameters: TuneParameter[]; prepared: { config: { File: { project: { objective: string } } }; inputs: unknown[] } } }
