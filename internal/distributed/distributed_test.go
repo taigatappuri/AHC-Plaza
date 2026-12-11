@@ -424,3 +424,18 @@ func TestAutoThreadsZeroPreservesWorkerDefaultThreads(t *testing.T) {
 		t.Fatalf("expected worker default threads=6, got resp=%d client=%d", resp.EffectiveThread, client.Threads())
 	}
 }
+
+func TestSSHOptionInjectionRejectedAndVolumeIsolated(t *testing.T) {
+	_, err := ProvisionRemoteWorker(context.Background(), ProvisionRequest{
+		Target: "-oProxyCommand=evil",
+	}, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "'-'") {
+		t.Fatalf("expected rejection of leading dash target, got: %v", err)
+	}
+	if got := containerVolumeName("ahc-plaza-worker"); got != DefaultVolumeName {
+		t.Fatalf("unexpected default volume name: %s", got)
+	}
+	if got := containerVolumeName("custom-worker"); got != "custom-worker-data" {
+		t.Fatalf("expected isolated volume name custom-worker-data, got %s", got)
+	}
+}

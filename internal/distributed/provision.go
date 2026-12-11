@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -21,11 +22,12 @@ const (
 	AskpassEnvMode   = "AHC_PLAZA_ASKPASS_MODE"
 	AskpassEnvSocket = "AHC_PLAZA_ASKPASS_SOCKET"
 
-	DefaultWorkerPort      = 9090
-	DefaultContainerName   = "ahc-plaza-worker"
-	DefaultWorkerImageName = "ahc-plaza-worker:local"
-	DefaultVolumeName      = "ahc-plaza-worker-data"
+	DefaultWorkerPort    = 9090
+	DefaultContainerName = "ahc-plaza-worker"
+	DefaultVolumeName    = "ahc-plaza-worker-data"
 )
+
+var validContainerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
 // HandleAskpassIfInvoked は OpenSSH の SSH_ASKPASS として自身が開かれた場合にパスワードを出力します。
 // main() の先頭で呼び出します。
@@ -64,9 +66,9 @@ type ProvisionRequest struct {
 	ContainerName string `json:"container_name,omitempty"` // デフォルト ahc-plaza-worker
 	Threads       int    `json:"threads,omitempty"`        // 0 = ワーカー自動
 	Group         string `json:"group,omitempty"`
-	Token         string `json:"token,omitempty"`          // 空なら自動生成
-	BinaryPath    string `json:"binary_path,omitempty"`    // 転送バイナリ上書き
-	RunBenchmark  *bool  `json:"run_benchmark,omitempty"`  // デフォルト true
+	Token         string `json:"token,omitempty"`         // 空なら自動生成
+	BinaryPath    string `json:"binary_path,omitempty"`   // 転送バイナリ上書き
+	RunBenchmark  *bool  `json:"run_benchmark,omitempty"` // デフォルト true
 }
 
 // ProvisionResult は自動セットアップの結果です。
@@ -279,21 +281,25 @@ func (s *sshSession) uploadFile(ctx context.Context, localPath, remotePath strin
 		return err
 	}
 	defer f.Close()
-	remoteDir := filepath.ToSlash(filepath.Dir(remotePath))
-	remoteCmd := fmt.Sprintf("mkdir -p %s && cat > %s && chmod %s %s",
-		shellQuote(remoteDir), shellQuote(remotePath), mode, shellQuote(remotePath))
-	_, stderr, err := s.runOnce(ctx, remoteCmd, f, s.sshPassword == "")
-	if err != nil {
-		return fmt.Errorf("ファイル転送失敗 (%s): %w (%s)", remotePath, err, strings.TrimSpace(stderr))
-	}
-	return nil
+	return s.upload(ctx, f, remotePath, mode)
 }
 
 func (s *sshSession) uploadBytes(ctx context.Context, data []byte, remotePath, mode string) error {
+	return s.upload(ctx, bytes.NewReader(data), remotePath, mode)
+}
+
+func (s *sshSession) upload(ctx context.Context, reader io.Reader, remotePath, mode string) error {
+	// 実行中のバイナリも置換できるよう、転送完了後に同じディレクトリ内で rename する。
 	remoteDir := filepath.ToSlash(filepath.Dir(remotePath))
-	remoteCmd := fmt.Sprintf("mkdir -p %s && cat > %s && chmod %s %s",
-		shellQuote(remoteDir), shellQuote(remotePath), mode, shellQuote(remotePath))
-	_, stderr, err := s.runOnce(ctx, remoteCmd, bytes.NewReader(data), s.sshPassword == "")
+	remoteCmd := fmt.Sprintf(`set -e
+umask 077
+mkdir -p %s
+tmp=$(mktemp %s)
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp"
+chmod %s "$tmp"
+mv -f "$tmp" %s`, shellQuote(remoteDir), shellQuote(remoteDir+"/.upload-XXXXXXXX"), mode, shellQuote(remotePath))
+	_, stderr, err := s.runOnce(ctx, "sh -c "+shellQuote(remoteCmd), reader, s.sshPassword == "")
 	if err != nil {
 		return fmt.Errorf("データ転送失敗 (%s): %w (%s)", remotePath, err, strings.TrimSpace(stderr))
 	}
@@ -347,8 +353,17 @@ func ProvisionRemoteWorker(ctx context.Context, req ProvisionRequest, creds Cred
 		}
 	}
 	target := strings.TrimSpace(req.Target)
-	if target == "" {
-		return ProvisionResult{}, errors.New("接続先（target）は必須です")
+	if err := validateSSHToken("接続先（target）", target, true); err != nil {
+		return ProvisionResult{}, err
+	}
+	if err := validateSSHToken("SSHユーザー（ssh_user）", strings.TrimSpace(req.SSHUser), false); err != nil {
+		return ProvisionResult{}, err
+	}
+	if err := validateSSHToken("公開ホスト（public_host）", strings.TrimSpace(req.PublicHost), false); err != nil {
+		return ProvisionResult{}, err
+	}
+	if req.SSHPort < 0 || req.SSHPort > 65535 || req.WorkerPort < 0 || req.Threads < 0 {
+		return ProvisionResult{}, errors.New("SSH ポート・ワーカーポート・並列数を確認してください")
 	}
 	if _, err := exec.LookPath("ssh"); err != nil {
 		return ProvisionResult{}, errors.New("ssh コマンドが見つかりません")
@@ -369,7 +384,7 @@ func ProvisionRemoteWorker(ctx context.Context, req ProvisionRequest, creds Cred
 	if containerName == "" {
 		containerName = DefaultContainerName
 	}
-	if !safeIDPattern.MatchString(containerName) {
+	if !validContainerName.MatchString(containerName) {
 		return ProvisionResult{}, fmt.Errorf("container_name が不正です: %q", containerName)
 	}
 	mode := strings.TrimSpace(req.Mode)
@@ -526,6 +541,7 @@ func ProvisionRemoteWorker(ctx context.Context, req ProvisionRequest, creds Cred
 
 func probeRemoteHost(ctx context.Context, sess *sshSession) (remoteProbe, error) {
 	script := `
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 printf 'OS=%s\n' "$(uname -s | tr '[:upper:]' '[:lower:]')"
 printf 'ARCH=%s\n' "$(uname -m)"
 printf 'CPU=%s\n' "$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
@@ -642,6 +658,25 @@ func runDockerCommand(ctx context.Context, sess *sshSession, probe remoteProbe, 
 	return sess.run(ctx, cmd, nil)
 }
 
+// 旧版のコンテナはエントリーポイントとデータボリュームでも識別できる。
+func removeWorkerContainerCommand(name string) string {
+	return fmt.Sprintf(`set -e
+names=$(docker container ls -a --format '{{.Names}}')
+if printf '%%s\n' "$names" | grep -Fxq -- %[1]s; then
+  owner=$(docker container inspect --format '{{index .Config.Labels "io.ahc-plaza.worker"}}' %[1]s)
+  if [ "$owner" != "1" ]; then
+    entry=$(docker container inspect --format '{{json .Config.Entrypoint}}' %[1]s)
+    volume=$(docker container inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' %[1]s)
+    if [ "$entry" != '["/usr/local/bin/ahc-plaza","worker","serve"]' ] || [ "$volume" != %[2]s ]; then
+      echo '同名の別コンテナが存在するため削除できません' >&2
+      exit 1
+    fi
+  fi
+  docker container rm -f %[1]s >/dev/null
+fi
+`, shellQuote(name), shellQuote(containerVolumeName(name)))
+}
+
 func deployDockerWorker(ctx context.Context, sess *sshSession, probe remoteProbe, req ProvisionRequest, containerName string, workerPort int, token string, logf func(string, ...any)) error {
 	image := strings.TrimSpace(req.DockerImage)
 	if image != "" {
@@ -650,7 +685,7 @@ func deployDockerWorker(ctx context.Context, sess *sshSession, probe remoteProbe
 			return fmt.Errorf("docker pull に失敗しました: %w (%s)", err, strings.TrimSpace(stderr))
 		}
 	} else {
-		image = DefaultWorkerImageName
+		image = strings.ToLower(containerName) + ":local"
 		binPath, cleanupBin, err := resolveTransferBinary(ctx, req.BinaryPath, probe.GoArch, logf)
 		if err != nil {
 			return err
@@ -659,7 +694,9 @@ func deployDockerWorker(ctx context.Context, sess *sshSession, probe remoteProbe
 
 		buildDir := "/tmp/ahc-plaza-worker-build-" + strconv.FormatInt(time.Now().UnixNano(), 10)
 		defer func() {
-			_, _, _ = sess.run(context.Background(), "rm -rf "+shellQuote(buildDir), nil)
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, _, _ = sess.runOnce(cleanupCtx, "rm -rf "+shellQuote(buildDir), nil, sess.sshPassword == "")
 		}()
 		logf("リモートへ Dockerfile とバイナリを転送しています...")
 		if err := sess.uploadBytes(ctx, []byte(EmbeddedWorkerDockerfile), buildDir+"/Dockerfile", "0644"); err != nil {
@@ -677,17 +714,17 @@ func deployDockerWorker(ctx context.Context, sess *sshSession, probe remoteProbe
 
 	logf("ワーカーコンテナを起動しています (%s, port=%d)...", containerName, workerPort)
 	listenAddr := fmt.Sprintf("0.0.0.0:%d", workerPort)
+	volumeName := containerVolumeName(containerName)
 	startCmd := fmt.Sprintf(
-		"docker rm -f %s >/dev/null 2>&1 || true; docker run -d --name %s --restart unless-stopped --network host -v %s:/data -e AHC_PLAZA_WORKER_LISTEN=%s -e AHC_PLAZA_WORKER_TOKEN=%s -e AHC_PLAZA_WORKER_THREADS=%d %s",
+		"docker run -d --label io.ahc-plaza.worker=1 --name %s --restart unless-stopped --network host -v %s:/data -e AHC_PLAZA_WORKER_LISTEN=%s -e AHC_PLAZA_WORKER_TOKEN=%s -e AHC_PLAZA_WORKER_THREADS=%d %s",
 		shellQuote(containerName),
-		shellQuote(containerName),
-		shellQuote(DefaultVolumeName),
+		shellQuote(volumeName),
 		shellQuote(listenAddr),
 		shellQuote(token),
 		req.Threads,
 		shellQuote(image),
 	)
-	if _, stderr, err := runDockerCommand(ctx, sess, probe, startCmd); err != nil {
+	if _, stderr, err := runDockerCommand(ctx, sess, probe, "sh -c "+shellQuote(removeWorkerContainerCommand(containerName)+startCmd)); err != nil {
 		return fmt.Errorf("docker run に失敗しました: %w (%s)", err, strings.TrimSpace(stderr))
 	}
 	return nil
@@ -705,12 +742,38 @@ func deployNativeWorker(ctx context.Context, sess *sshSession, probe remoteProbe
 	if homeErr != nil || home == "" {
 		return fmt.Errorf("リモートの HOME ディレクトリを取得できません: %w (%s)", homeErr, strings.TrimSpace(stderr))
 	}
-	logf("リモートへ ahc-plaza バイナリを転送しています (%s/.local/bin/ahc-plaza)...", home)
-	if err := sess.uploadFile(ctx, binPath, home+"/.local/bin/ahc-plaza", "0755"); err != nil {
+	workerBin := home + "/.local/share/ahc-plaza-worker/bin/ahc-plaza"
+	logf("リモートへワーカー専用バイナリを転送しています (%s)...", workerBin)
+	if err := sess.uploadFile(ctx, binPath, workerBin, "0755"); err != nil {
 		return err
 	}
 	return startNativeService(ctx, sess, probe, home, workerPort, req.Threads, token, logf)
 }
+
+// 異常終了後の PID が別プロセスに再利用されていた場合は、そのプロセスを停止しない。
+const stopNativeProcess = `set -e
+data="$HOME/.local/share/ahc-plaza-worker"
+pidfile="$data/worker.pid"
+if [ -f "$pidfile" ]; then
+  pid=$(cat "$pidfile")
+  case "$pid" in ''|*[!0-9]*) pid=0;; esac
+  if [ "$pid" -gt 1 ] && [ -r "/proc/$pid/cmdline" ]; then
+    exe=$(readlink "/proc/$pid/exe" || true)
+    case "${exe% (deleted)}" in "$data/bin/ahc-plaza"|"$HOME/.local/bin/ahc-plaza")
+      if tr '\0' '\n' < "/proc/$pid/cmdline" | grep -Fxq -- "$data"; then
+        kill "$pid"
+        i=0
+        while [ -e "/proc/$pid/exe" ]; do
+          i=$((i+1))
+          [ "$i" -lt 100 ] || { echo 'ワーカーの停止を確認できません' >&2; exit 1; }
+          sleep 0.1
+        done
+      fi
+    ;; esac
+  fi
+  rm -f "$pidfile"
+fi
+`
 
 func startNativeService(ctx context.Context, sess *sshSession, probe remoteProbe, home string, workerPort, threads int, token string, logf func(string, ...any)) error {
 	dataDir := home + "/.local/share/ahc-plaza-worker"
@@ -718,6 +781,9 @@ func startNativeService(ctx context.Context, sess *sshSession, probe remoteProbe
 		return err
 	}
 	listenAddr := fmt.Sprintf("0.0.0.0:%d", workerPort)
+	if _, stderr, err := sess.run(ctx, "sh -c "+shellQuote(stopNativeProcess), nil); err != nil {
+		return fmt.Errorf("既存ワーカーを停止できません: %w (%s)", err, strings.TrimSpace(stderr))
+	}
 	if probe.HasSystemdUsr {
 		logf("systemd --user サービスとしてワーカーを登録・起動しています...")
 		unit := fmt.Sprintf(`[Unit]
@@ -726,18 +792,19 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%s/.local/bin/ahc-plaza worker serve --listen %s --data-dir %s --threads %d
+Environment="PATH=%%h/.cargo/bin:%%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart="%%h/.local/share/ahc-plaza-worker/bin/ahc-plaza" worker serve --listen %s --data-dir "%%h/.local/share/ahc-plaza-worker" --threads %d
 Restart=on-failure
 RestartSec=3
 
 [Install]
 WantedBy=default.target
-`, home, listenAddr, dataDir, threads)
+`, listenAddr, threads)
 		unitPath := home + "/.config/systemd/user/ahc-plaza-worker.service"
 		if err := sess.uploadBytes(ctx, []byte(unit), unitPath, "0644"); err != nil {
 			return err
 		}
-		if _, stderr, err := sess.run(ctx, "systemctl --user daemon-reload && systemctl --user enable --now ahc-plaza-worker.service && systemctl --user restart ahc-plaza-worker.service", nil); err != nil {
+		if _, stderr, err := sess.run(ctx, "systemctl --user daemon-reload && systemctl --user enable ahc-plaza-worker.service && systemctl --user restart ahc-plaza-worker.service", nil); err != nil {
 			return fmt.Errorf("systemd サービス起動に失敗しました: %w (%s)", err, strings.TrimSpace(stderr))
 		}
 		return nil
@@ -746,9 +813,8 @@ WantedBy=default.target
 	pidFile := dataDir + "/worker.pid"
 	logFile := dataDir + "/worker.log"
 	cmd := fmt.Sprintf(
-		"if [ -f %s ]; then kill $(cat %s) >/dev/null 2>&1 || true; rm -f %s; fi; nohup %s worker serve --listen %s --data-dir %s --threads %d >%s 2>&1 </dev/null & echo $! > %s",
-		shellQuote(pidFile), shellQuote(pidFile), shellQuote(pidFile),
-		shellQuote(home+"/.local/bin/ahc-plaza"), shellQuote(listenAddr), shellQuote(dataDir), threads,
+		"export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:$PATH\"; nohup %s worker serve --listen %s --data-dir %s --threads %d >%s 2>&1 </dev/null & echo $! > %s",
+		shellQuote(dataDir+"/bin/ahc-plaza"), shellQuote(listenAddr), shellQuote(dataDir), threads,
 		shellQuote(logFile), shellQuote(pidFile),
 	)
 	if _, stderr, err := sess.run(ctx, "sh -c "+shellQuote(cmd), nil); err != nil {
@@ -765,8 +831,8 @@ func UninstallRemoteWorker(ctx context.Context, node WorkerNode, req UninstallRe
 		}
 	}
 	target := strings.TrimSpace(node.SSHHost)
-	if target == "" {
-		return errors.New("このノードには SSH 接続先が記録されていないため自動アンインストールできません")
+	if err := validateSSHToken("SSH接続先", target, true); err != nil {
+		return errors.New("このノードには有効な SSH 接続先が記録されていないため自動アンインストールできません")
 	}
 	selfBin, err := os.Executable()
 	if err != nil {
@@ -792,13 +858,20 @@ func UninstallRemoteWorker(ctx context.Context, node WorkerNode, req UninstallRe
 		if containerName == "" {
 			containerName = DefaultContainerName
 		}
-		logf("Docker コンテナ (%s) を停止・削除しています...", containerName)
-		cmd := "docker rm -f " + shellQuote(containerName) + " >/dev/null 2>&1 || true"
-		if req.RemoveData {
-			logf("キャッシュボリューム (%s) も削除します...", DefaultVolumeName)
-			cmd += "; docker volume rm " + shellQuote(DefaultVolumeName) + " >/dev/null 2>&1 || true"
+		if !validContainerName.MatchString(containerName) {
+			return fmt.Errorf("container_name が不正です: %q", containerName)
 		}
-		if _, stderr, err := runDockerCommand(ctx, sess, probe, cmd); err != nil {
+		logf("Docker コンテナ (%s) を停止・削除しています...", containerName)
+		volumeName := containerVolumeName(containerName)
+		cmd := removeWorkerContainerCommand(containerName)
+		if req.RemoveData {
+			logf("キャッシュボリューム (%s) も削除します...", volumeName)
+			cmd += fmt.Sprintf(`volumes=$(docker volume ls --format '{{.Name}}')
+if printf '%%s\n' "$volumes" | grep -Fxq -- %[1]s; then
+  docker volume rm %[1]s >/dev/null
+fi`, shellQuote(volumeName))
+		}
+		if _, stderr, err := runDockerCommand(ctx, sess, probe, "sh -c "+shellQuote(cmd)); err != nil {
 			return fmt.Errorf("Docker アンインストールに失敗しました: %w (%s)", err, strings.TrimSpace(stderr))
 		}
 		logf("Docker ワーカーを削除しました。")
@@ -806,14 +879,14 @@ func UninstallRemoteWorker(ctx context.Context, node WorkerNode, req UninstallRe
 	}
 
 	logf("ネイティブワーカーを停止・削除しています...")
-	script := `
-systemctl --user disable --now ahc-plaza-worker.service >/dev/null 2>&1 || true
-rm -f "$HOME/.config/systemd/user/ahc-plaza-worker.service"
-systemctl --user daemon-reload >/dev/null 2>&1 || true
-if [ -f "$HOME/.local/share/ahc-plaza-worker/worker.pid" ]; then
-  kill "$(cat "$HOME/.local/share/ahc-plaza-worker/worker.pid")" >/dev/null 2>&1 || true
-  rm -f "$HOME/.local/share/ahc-plaza-worker/worker.pid"
+	script := stopNativeProcess + `
+unit="$HOME/.config/systemd/user/ahc-plaza-worker.service"
+if [ -f "$unit" ]; then
+  systemctl --user disable --now ahc-plaza-worker.service
+  rm -f "$unit"
+  systemctl --user daemon-reload
 fi
+rm -f "$data/bin/ahc-plaza"
 `
 	if req.RemoveData {
 		script += `rm -rf "$HOME/.local/share/ahc-plaza-worker"` + "\n"
@@ -825,15 +898,38 @@ fi
 	return nil
 }
 
+func containerVolumeName(containerName string) string {
+	if containerName == "" || containerName == DefaultContainerName {
+		return DefaultVolumeName
+	}
+	return containerName + "-data"
+}
+
+func validateSSHToken(label, value string, required bool) error {
+	if value == "" {
+		if required {
+			return fmt.Errorf("%sは必須です", label)
+		}
+		return nil
+	}
+	if strings.HasPrefix(value, "-") {
+		return fmt.Errorf("%sは '-' で始められません", label)
+	}
+	if strings.ContainsAny(value, "\r\n\t \x00") {
+		return fmt.Errorf("%sに空白や制御文字は使用できません", label)
+	}
+	return nil
+}
+
 // DiscoveredPeer は Tailscale 等から検出された接続候補です。
 type DiscoveredPeer struct {
-	Source   string `json:"source"`
-	Name     string `json:"name"`
-	Host     string `json:"host"`
-	IP       string `json:"ip"`
-	OS       string `json:"os"`
-	Online   bool   `json:"online"`
-	DNSName  string `json:"dns_name,omitempty"`
+	Source  string `json:"source"`
+	Name    string `json:"name"`
+	Host    string `json:"host"`
+	IP      string `json:"ip"`
+	OS      string `json:"os"`
+	Online  bool   `json:"online"`
+	DNSName string `json:"dns_name,omitempty"`
 }
 
 // DiscoverTailscalePeers はローカルに tailscale CLI がある場合のみオンライン端末を候補として返します。
